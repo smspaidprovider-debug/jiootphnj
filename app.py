@@ -210,17 +210,15 @@ except Exception as _fb_imp_err:
     print(f"⚠️ [Firebase] Module import warning: {_fb_imp_err}", flush=True)
     _firebase_sync = None
 
+_wal_initialized_paths = set()
+
 def get_db_conn():
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    # WAL mode lets readers run while a write is in progress instead of
-    # locking the whole file (default rollback-journal mode serializes
-    # every connection against every other one). Under thousands of
-    # concurrent workers this was a major source of the 3-4s reply delay.
-    # busy_timeout makes a connection wait for a released lock instead of
-    # raising "database is locked" immediately.
     try:
-        conn.execute("PRAGMA journal_mode=WAL")
+        if DB_PATH not in _wal_initialized_paths:
+            conn.execute("PRAGMA journal_mode=WAL")
+            _wal_initialized_paths.add(DB_PATH)
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA busy_timeout=5000")
     except Exception:
@@ -2933,8 +2931,8 @@ def _get_session() -> requests.Session:
     if not hasattr(_tl, "session"):
         s = requests.Session()
         a = HTTPAdapter(
-            pool_connections=4,
-            pool_maxsize=8,
+            pool_connections=16,
+            pool_maxsize=32,
             max_retries=_Retry(total=0),  # retries handled in api_call below
         )
         s.mount("https://", a)
@@ -3159,9 +3157,13 @@ def _clean_reply_markup_copy(reply_markup, strip_emoji=False, strip_style=False,
     return rm
 
 
+_bot_btn_icons_blocked = False
+
+
 def send_message(chat_id, text, reply_markup=None, parse_mode="HTML"):
+    global _bot_btn_icons_blocked
     safe_text = _truncate_tg_text(text)
-    init_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=False, strip_style=False) if reply_markup else None
+    init_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=_bot_btn_icons_blocked, strip_style=False) if reply_markup else None
     payload = {"chat_id": chat_id, "text": safe_text, "parse_mode": parse_mode, "disable_web_page_preview": True}
     if init_rm:
         payload["reply_markup"] = init_rm
@@ -3171,13 +3173,15 @@ def send_message(chat_id, text, reply_markup=None, parse_mode="HTML"):
     if res.get("error_code") == 400:
         desc0 = str(res.get("description", ""))
         print(f"[sendMessage 400] chat={chat_id} err={desc0} -> retrying fallback", flush=True)
+        _btn_ids_checked_ok = False
         # Surgical fallback for DOCUMENT_INVALID: identify & strip ONLY bad emoji IDs so valid ones stay!
         if "DOCUMENT_INVALID" in desc0.upper():
-            bad_ids = _validate_custom_emoji_ids(_extract_custom_emoji_ids(text, reply_markup))
+            all_eids = _extract_custom_emoji_ids(text, reply_markup)
+            bad_ids = _validate_custom_emoji_ids(all_eids)
             if bad_ids:
                 print(f"[sendMessage] stripped invalid custom emoji IDs: {sorted(bad_ids)}", flush=True)
                 surg_text = _truncate_tg_text(text)
-                surg_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=False, strip_style=False) if reply_markup else None
+                surg_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=_bot_btn_icons_blocked, strip_style=False) if reply_markup else None
                 surg = {"chat_id": chat_id, "text": surg_text, "parse_mode": parse_mode, "disable_web_page_preview": True}
                 if surg_rm:
                     surg["reply_markup"] = surg_rm
@@ -3185,6 +3189,9 @@ def send_message(chat_id, text, reply_markup=None, parse_mode="HTML"):
                 if res_surg.get("ok"):
                     return res_surg
                 safe_text = surg_text
+            _btn_eids = _extract_custom_emoji_ids(None, reply_markup)
+            if _btn_eids and all(eid in _VALID_CUSTOM_EMOJI_IDS for eid in _btn_eids):
+                _btn_ids_checked_ok = True
         # Fallback 1: keep body <tg-emoji> and button style; only strip button icon_custom_emoji_id
         if reply_markup:
             fb0_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=False)
@@ -3193,6 +3200,9 @@ def send_message(chat_id, text, reply_markup=None, parse_mode="HTML"):
                 fb0["reply_markup"] = fb0_rm
             res0 = api_call("sendMessage", fb0)
             if res0.get("ok"):
+                if _btn_ids_checked_ok and not _bot_btn_icons_blocked:
+                    _bot_btn_icons_blocked = True
+                    print("⚡ [fast-mode] Telegram rejected verified button icon_custom_emoji_id for this bot; skipping button icons for instant replies (body <tg-emoji> & button colors kept).", flush=True)
                 return res0
         # Fallback 2: strip <tg-emoji> from text + button icons, keep button style
         fb1_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=False) if reply_markup else None
@@ -3339,8 +3349,9 @@ def send_photo(chat_id, photo_url_or_file_id, caption="", reply_markup=None, par
     return res
 
 def edit_message(chat_id, message_id, text, reply_markup=None, parse_mode="HTML"):
+    global _bot_btn_icons_blocked
     safe_text = _truncate_tg_text(text)
-    init_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=False, strip_style=False) if reply_markup else None
+    init_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=_bot_btn_icons_blocked, strip_style=False) if reply_markup else None
     payload = {"chat_id": chat_id, "message_id": message_id, "text": safe_text, "parse_mode": parse_mode, "disable_web_page_preview": True}
     if init_rm:
         payload["reply_markup"] = init_rm
@@ -3357,13 +3368,15 @@ def edit_message(chat_id, message_id, text, reply_markup=None, parse_mode="HTML"
         return send_message(chat_id, text, reply_markup=reply_markup, parse_mode=parse_mode)
     if res.get("error_code") == 400:
         print(f"[editMessageText 400] chat={chat_id} msg={message_id} err={desc} -> retrying fallback", flush=True)
+        _btn_ids_checked_ok = False
         # Surgical fallback for DOCUMENT_INVALID: identify & strip ONLY bad emoji IDs so valid ones stay!
         if "DOCUMENT_INVALID" in desc.upper():
-            bad_ids = _validate_custom_emoji_ids(_extract_custom_emoji_ids(text, reply_markup))
+            all_eids = _extract_custom_emoji_ids(text, reply_markup)
+            bad_ids = _validate_custom_emoji_ids(all_eids)
             if bad_ids:
                 print(f"[editMessageText] stripped invalid custom emoji IDs: {sorted(bad_ids)}", flush=True)
                 surg_text = _truncate_tg_text(text)
-                surg_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=False, strip_style=False) if reply_markup else None
+                surg_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=_bot_btn_icons_blocked, strip_style=False) if reply_markup else None
                 surg = {"chat_id": chat_id, "message_id": message_id, "text": surg_text, "parse_mode": parse_mode, "disable_web_page_preview": True}
                 if surg_rm:
                     surg["reply_markup"] = surg_rm
@@ -3371,6 +3384,9 @@ def edit_message(chat_id, message_id, text, reply_markup=None, parse_mode="HTML"
                 if res_surg.get("ok") or "message is not modified" in str(res_surg.get("description", "")).lower():
                     return res_surg
                 safe_text = surg_text
+            _btn_eids = _extract_custom_emoji_ids(None, reply_markup)
+            if _btn_eids and all(eid in _VALID_CUSTOM_EMOJI_IDS for eid in _btn_eids):
+                _btn_ids_checked_ok = True
         # Fallback 1: keep body <tg-emoji> and button style; only strip button icon_custom_emoji_id
         if reply_markup:
             fb0_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=False)
@@ -3379,6 +3395,9 @@ def edit_message(chat_id, message_id, text, reply_markup=None, parse_mode="HTML"
                 fb0["reply_markup"] = fb0_rm
             res0 = api_call("editMessageText", fb0)
             if res0.get("ok") or "message is not modified" in str(res0.get("description", "")).lower():
+                if _btn_ids_checked_ok and not _bot_btn_icons_blocked:
+                    _bot_btn_icons_blocked = True
+                    print("⚡ [fast-mode] Telegram rejected verified button icon_custom_emoji_id for this bot; skipping button icons for instant replies (body <tg-emoji> & button colors kept).", flush=True)
                 return res0
         # Fallback 2: strip <tg-emoji> + button icons, keep button style
         fb1_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=False) if reply_markup else None
@@ -3545,7 +3564,7 @@ def broadcast_copymessage(from_chat_id, msg_id):
     def _send_one(user_id):
         payload = {"chat_id": user_id, "from_chat_id": from_chat_id, "message_id": msg_id}
         try:
-            res = requests.post(url, json=payload, timeout=10).json()
+            res = _get_session().post(url, json=payload, timeout=10).json()
             with lock:
                 if res.get("ok"): results["success"] += 1
                 else: results["failed"] += 1
@@ -3565,14 +3584,28 @@ def broadcast_copymessage(from_chat_id, msg_id):
         f"❌ Failed: {results['failed']}\n👥 Total Sent: {len(users)}"
     ))
 
+_GLOBAL_EMOJI_KEYS_SORTED = sorted(GLOBAL_BODY_EMOJIS.keys(), key=len, reverse=True)
+_GLOBAL_EMOJI_RE = re.compile("|".join(re.escape(k) for k in _GLOBAL_EMOJI_KEYS_SORTED)) if _GLOBAL_EMOJI_KEYS_SORTED else None
+_TG_EMOJI_SPLIT_RE = re.compile(r'(<tg-emoji.*?</tg-emoji>)', re.DOTALL)
+
+def _replace_global_emoji(match):
+    ch = match.group(0)
+    prem_id = GLOBAL_BODY_EMOJIS.get(ch)
+    if prem_id and prem_id not in _INVALID_CUSTOM_EMOJI_IDS:
+        return f'<tg-emoji emoji-id="{prem_id}">{ch}</tg-emoji>'
+    return ch
+
 def render_body_text(text):
     if not text: return str(text)
-    parts = re.split(r'(<tg-emoji.*?</tg-emoji>)', str(text))
+    s = str(text)
+    if _GLOBAL_EMOJI_RE is None:
+        return s
+    if "<tg-emoji" not in s:
+        return _GLOBAL_EMOJI_RE.sub(_replace_global_emoji, s)
+    parts = _TG_EMOJI_SPLIT_RE.split(s)
     for i in range(len(parts)):
-        if not parts[i].startswith('<tg-emoji'):
-            for normal_emj, prem_id in GLOBAL_BODY_EMOJIS.items():
-                if normal_emj in parts[i]:
-                    parts[i] = parts[i].replace(normal_emj, f'<tg-emoji emoji-id="{prem_id}">{normal_emj}</tg-emoji>')
+        if parts[i] and not parts[i].startswith('<tg-emoji'):
+            parts[i] = _GLOBAL_EMOJI_RE.sub(_replace_global_emoji, parts[i])
     return "".join(parts)
 
 def extract_premium_html(msg):
@@ -4392,6 +4425,8 @@ def _service_visible_to_users(service: str) -> bool:
 _fj_cache = {}      # {user_id: (result_bool, timestamp)}
 _FJ_CACHE_TTL = 120  # seconds — avoid live API call on every button press
 
+_fj_meta_cache = {}  # {ch: (url, title, ts)}
+
 def check_force_join(user_id):
     if not bot_settings["fj_on"] or not bot_settings["fj_channels"]: return True
     if is_admin(user_id): return True
@@ -4399,63 +4434,60 @@ def check_force_join(user_id):
     cached = _fj_cache.get(user_id)
     if cached and (_now - cached[1] < _FJ_CACHE_TTL):
         return cached[0]
-    for ch in bot_settings["fj_channels"]:
+    channels = list(bot_settings["fj_channels"])
+
+    def _check_one(ch):
         try:
-            res = api_call("getChatMember", {"chat_id": ch, "user_id": user_id})
+            res = api_call("getChatMember", {"chat_id": ch, "user_id": user_id}, _retry=1, _timeout=6)
             if res.get("ok"):
-                status = res["result"].get("status", "left")
-                if status in ["left", "kicked"]:
-                    _fj_cache[user_id] = (False, _now)
-                    return False
-                # status is "member", "administrator", or "creator" — OK, continue
-            else:
-                # API returned not-ok for any reason (bot not in channel, chat not
-                # found, user not found, network error, etc.).  Previously only a
-                # small set of hardcoded keywords triggered a False return; any
-                # other error silently fell through and returned True (joined) —
-                # so Force Join was invisible when the bot wasn't a member of the
-                # channel, or when Telegram returned an unexpected error description.
-                # Conservative fix: treat ANY not-ok response as "not verified" →
-                # show Force Join so the user can explicitly confirm.
-                _fj_cache[user_id] = (False, _now)
-                return False
-        except Exception:
-            # Network / timeout error — can't verify; treat conservatively.
-            _fj_cache[user_id] = (False, _now)
+                return res["result"].get("status", "left") not in ("left", "kicked")
             return False
-    _fj_cache[user_id] = (True, _now)
-    return True
+        except Exception:
+            return False
+
+    if len(channels) == 1:
+        ok = _check_one(channels[0])
+    else:
+        with ThreadPoolExecutor(max_workers=min(6, len(channels))) as pool:
+            ok = all(pool.map(_check_one, channels))
+
+    _fj_cache[user_id] = (ok, _now)
+    return ok
 
 def _get_fj_invite_link(ch):
-    ch = str(ch)
-    if ch.startswith("@"):
-        return f"https://t.me/{ch.lstrip('@')}"
-    inv = api_call("exportChatInviteLink", {"chat_id": ch})
-    if inv.get("ok"):
-        return inv["result"]
-    chat_info = api_call("getChat", {"chat_id": ch})
-    return chat_info.get("result", {}).get("invite_link", "")
+    ch_s = str(ch)
+    if ch_s.startswith("@"):
+        return f"https://t.me/{ch_s.lstrip('@')}"
+    cached = _fj_meta_cache.get(("link", ch_s))
+    if cached and (time.time() - cached[1] < 600):
+        return cached[0]
+    inv = api_call("exportChatInviteLink", {"chat_id": ch}, _retry=1, _timeout=6)
+    url = inv["result"] if inv.get("ok") else ""
+    if not url:
+        chat_info = api_call("getChat", {"chat_id": ch}, _retry=1, _timeout=6)
+        url = chat_info.get("result", {}).get("invite_link", "")
+    if url:
+        _fj_meta_cache[("link", ch_s)] = (url, time.time())
+    return url
 
 def _get_chat_title(ch):
-    """Fetch the title/name of a channel or group from Telegram.
-    Prefers username (handle) over title — title can be arbitrary short text.
-    For private channels/groups with no username, falls back to title."""
-    try:
-        ch_info = api_call("getChat", {"chat_id": ch})
-        result = ch_info.get("result", {})
-        username = result.get("username")   # e.g. "AmirXOtp"
-        title = result.get("title")         # e.g. "ه"
-        if username:
-            return username  # prefer handle — always matches what admin added
-        if title:
-            return title     # private channel/group — no username, use title
-    except:
-        pass
-    # Safe fallback: strip @ for usernames, keep numeric IDs as-is
+    """Fetch the title/name of a channel or group from Telegram (cached 10 min)."""
     ch_str = str(ch)
-    if ch_str.startswith("@"):
-        return ch_str[1:]
-    return ch_str
+    cached = _fj_meta_cache.get(("title", ch_str))
+    if cached and (time.time() - cached[1] < 600):
+        return cached[0]
+    try:
+        ch_info = api_call("getChat", {"chat_id": ch}, _retry=1, _timeout=6)
+        result = ch_info.get("result", {})
+        username = result.get("username")
+        title = result.get("title")
+        val = username or title
+        if val:
+            _fj_meta_cache[("title", ch_str)] = (val, time.time())
+            return val
+    except Exception:
+        pass
+    return ch_str[1:] if ch_str.startswith("@") else ch_str
 
 def send_force_join_msg(chat_id):
     kb = []
@@ -10160,21 +10192,40 @@ def _handle_withdrawal_history_callback(call):
         pass
 
 
+_FAST_ACK_EXACT = {
+    "get_number", "bulk_home", "open_traffic_report", "open_leaderboard",
+    "open_top_referrer", "system_settings", "back_to_admin", "num_mgmt",
+    "view_stock", "database_management", "manage_panels", "open_settings",
+    "manage_emojis", "user_management", "manage_admins", "manage_fj",
+    "manage_otp_groups", "dxa_control", "voltx_control", "stex_control",
+    "ivasms_control", "mknetwork_control", "close_msg", "cancel_state",
+    "profile_withdraw", "refresh_all_2fa", "gen_2fa",
+}
+_FAST_ACK_PREFIXES = ("g_s_", "bulk_svc_", "bulk_cnt_", "bulk_cust_")
+
 def handle_callback(call):
     if call.get("id") == "internal":
         _handle_callback_inner(call)
         return
     _tl.cb_answered = False
+    cid = call.get("id")
+    cb_data = str(call.get("data") or "")
+    # Immediately clear Telegram's loading spinner in background for pure-navigation clicks
+    if cid and (cb_data in _FAST_ACK_EXACT or cb_data.startswith(_FAST_ACK_PREFIXES)):
+        _tl.cb_answered = True
+        threading.Thread(
+            target=lambda _c=cid: api_call("answerCallbackQuery", {"callback_query_id": _c}, _retry=1, _timeout=4),
+            daemon=True,
+        ).start()
     try:
         _handle_callback_inner(call)
     finally:
         if not getattr(_tl, "cb_answered", False):
-            cid = call.get("id")
             if cid and cid != "internal":
-                try:
-                    answer_callback(cid)
-                except Exception:
-                    pass
+                threading.Thread(
+                    target=lambda _c=cid: api_call("answerCallbackQuery", {"callback_query_id": _c}, _retry=1, _timeout=4),
+                    daemon=True,
+                ).start()
 
 def _handle_callback_inner(call):
     global total_assigned_stats, voltx_assigned_numbers, stex_assigned_numbers, ivasms_assigned_numbers, mknetwork_assigned_numbers
@@ -15710,11 +15761,23 @@ def main():
     for _ in range(4):
         threading.Thread(target=_dispatch_worker, daemon=True).start()
 
+    # Lightweight external health warm-ping if Render exposes RENDER_EXTERNAL_URL
+    _render_ext_url = (os.environ.get("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
+    if _render_ext_url:
+        def _render_keepalive_loop():
+            while True:
+                time.sleep(540)  # every 9 minutes
+                try:
+                    requests.get(f"{_render_ext_url}/health", timeout=8)
+                except Exception:
+                    pass
+        threading.Thread(target=_render_keepalive_loop, daemon=True, name="render-keepalive").start()
+
     print("🚀 Telegram getUpdates polling loop active!", flush=True)
     offset = None
     while True:
         try:
-            _poll_payload = {"timeout": 25}
+            _poll_payload = {"timeout": 25, "allowed_updates": ["message", "callback_query"]}
             if offset is not None:
                 _poll_payload["offset"] = offset
             updates = api_call("getUpdates", payload=_poll_payload, _retry=1, _timeout=35, _session=tg_session)
