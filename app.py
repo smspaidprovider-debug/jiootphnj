@@ -2942,15 +2942,126 @@ def api_call(method, payload=None, _retry=3, _timeout=10, _session=None):
             return {}
     return {}
 
+_custom_emoji_lock = threading.Lock()
+_VALID_CUSTOM_EMOJI_IDS = set()
+_INVALID_CUSTOM_EMOJI_IDS = set()
+_TG_EMOJI_TAG_RE = re.compile(r'<tg-emoji\b[^>]*\bemoji-id=["\']([^"\']*)["\'][^>]*>(.*?)</tg-emoji>', re.DOTALL)
+
+
 def _strip_tg_emojis(txt: str) -> str:
     if not isinstance(txt, str):
         return txt
     return re.sub(r'<tg-emoji\b[^>]*>(.*?)</tg-emoji>', r'\1', txt, flags=re.DOTALL)
 
 
+def _strip_invalid_tg_emojis(txt: str) -> str:
+    if not isinstance(txt, str) or "<tg-emoji" not in txt:
+        return txt
+    def _repl(m):
+        eid = (m.group(1) or "").strip()
+        inner = m.group(2)
+        if not eid.isdigit() or eid in _INVALID_CUSTOM_EMOJI_IDS:
+            return inner
+        return m.group(0)
+    return _TG_EMOJI_TAG_RE.sub(_repl, txt)
+
+
+def _extract_custom_emoji_ids(text=None, reply_markup=None):
+    ids = set()
+    if isinstance(text, str) and "<tg-emoji" in text:
+        for m in _TG_EMOJI_TAG_RE.finditer(text):
+            eid = (m.group(1) or "").strip()
+            if eid.isdigit():
+                ids.add(eid)
+    if isinstance(reply_markup, dict):
+        for key in ("inline_keyboard", "keyboard"):
+            for row in reply_markup.get(key) or []:
+                if not isinstance(row, list):
+                    continue
+                for btn in row:
+                    if isinstance(btn, dict):
+                        eid = str(btn.get("icon_custom_emoji_id") or "").strip()
+                        if eid.isdigit():
+                            ids.add(eid)
+    return ids
+
+
+def _validate_custom_emoji_ids(ids):
+    """Query Telegram getCustomEmojiStickers for unchecked IDs so only truly
+    invalid custom emoji IDs are stripped while all valid Premium Emojis stay intact."""
+    with _custom_emoji_lock:
+        unchecked = [
+            str(x).strip() for x in (ids or ())
+            if str(x).strip().isdigit()
+            and str(x).strip() not in _VALID_CUSTOM_EMOJI_IDS
+            and str(x).strip() not in _INVALID_CUSTOM_EMOJI_IDS
+        ]
+    if not unchecked:
+        return set()
+    newly_invalid = set()
+    for i in range(0, len(unchecked), 100):
+        chunk = unchecked[i:i + 100]
+        res = api_call("getCustomEmojiStickers", {"custom_emoji_ids": chunk}, _retry=1, _timeout=8)
+        if not res.get("ok"):
+            # Do not mark as invalid on transient network error
+            continue
+        found = {str(s.get("custom_emoji_id")) for s in (res.get("result") or []) if s.get("custom_emoji_id")}
+        with _custom_emoji_lock:
+            for cid in chunk:
+                if cid in found:
+                    _VALID_CUSTOM_EMOJI_IDS.add(cid)
+                else:
+                    _INVALID_CUSTOM_EMOJI_IDS.add(cid)
+                    newly_invalid.add(cid)
+    return newly_invalid
+
+
+def _audit_all_custom_emoji_ids():
+    """Background startup check for configured custom emoji IDs."""
+    try:
+        pool = set()
+        for v in GLOBAL_BODY_EMOJIS.values():
+            if isinstance(v, str) and v.isdigit():
+                pool.add(v)
+        for v in PEM.values():
+            if isinstance(v, str):
+                pool.update(_extract_custom_emoji_ids(v))
+        for v in CURRENCY_EMOJI_IDS.values():
+            if isinstance(v, str) and v.isdigit():
+                pool.add(v)
+        for v in (SETTINGS_EMOJI_ID, OTP_EMOJI_ID):
+            if isinstance(v, str) and v.isdigit():
+                pool.add(v)
+        for d in (bot_settings.get("premium_flags") or {}).values():
+            if isinstance(d, dict) and str(d.get("id", "")).isdigit():
+                pool.add(str(d["id"]))
+        for d in (bot_settings.get("premium_apps") or {}).values():
+            if isinstance(d, dict) and str(d.get("id", "")).isdigit():
+                pool.add(str(d["id"]))
+        if pool:
+            bad = _validate_custom_emoji_ids(pool)
+            print(
+                f"✨ [emoji-check] checked={len(pool)} valid={len(_VALID_CUSTOM_EMOJI_IDS)} invalid={len(_INVALID_CUSTOM_EMOJI_IDS)}"
+                + (f" bad={sorted(bad)[:10]}" if bad else ""),
+                flush=True,
+            )
+    except Exception as _ec_exc:
+        print(f"[emoji-check] skipped: {_ec_exc}", flush=True)
+
+
+def _ensure_nonempty_tg_text(txt) -> str:
+    s = str(txt or "")
+    # Telegram rejects empty strings or invisible filler characters (e.g. Hangul Filler U+3164) as MESSAGE_EMPTY
+    visible = re.sub(r'[\s\u3164\u2800\u200b\u200c\u200d\ufeff]+', '', re.sub(r'<[^>]+>', '', s))
+    if not visible:
+        return "•"
+    return s
+
+
 def _truncate_tg_text(txt, limit: int = 4090) -> str:
     if not isinstance(txt, str):
         txt = str(txt or "")
+    txt = _ensure_nonempty_tg_text(_strip_invalid_tg_emojis(txt))
     if len(txt) <= limit:
         return txt
     cut = txt[:limit - 12]
@@ -2988,6 +3099,12 @@ def _clean_reply_markup_copy(reply_markup, strip_emoji=False, strip_style=False,
                 if isinstance(btn, dict):
                     if strip_emoji:
                         btn.pop("icon_custom_emoji_id", None)
+                    elif "icon_custom_emoji_id" in btn:
+                        _eid = str(btn.get("icon_custom_emoji_id") or "").strip()
+                        if (not _eid.isdigit()) or (_eid in _INVALID_CUSTOM_EMOJI_IDS):
+                            btn.pop("icon_custom_emoji_id", None)
+                        else:
+                            btn["icon_custom_emoji_id"] = _eid
                     if strip_style:
                         btn.pop("style", None)
                     if strip_copy_text and "copy_text" in btn:
@@ -3023,6 +3140,20 @@ def send_message(chat_id, text, reply_markup=None, parse_mode="HTML"):
     if res.get("error_code") == 400:
         desc0 = str(res.get("description", ""))
         print(f"[sendMessage 400] chat={chat_id} err={desc0} -> retrying fallback", flush=True)
+        # Surgical fallback for DOCUMENT_INVALID: identify & strip ONLY bad emoji IDs so valid ones stay!
+        if "DOCUMENT_INVALID" in desc0.upper():
+            bad_ids = _validate_custom_emoji_ids(_extract_custom_emoji_ids(text, reply_markup))
+            if bad_ids:
+                print(f"[sendMessage] stripped invalid custom emoji IDs: {sorted(bad_ids)}", flush=True)
+                surg_text = _truncate_tg_text(text)
+                surg_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=False, strip_style=False) if reply_markup else None
+                surg = {"chat_id": chat_id, "text": surg_text, "parse_mode": parse_mode, "disable_web_page_preview": True}
+                if surg_rm:
+                    surg["reply_markup"] = surg_rm
+                res_surg = api_call("sendMessage", surg)
+                if res_surg.get("ok"):
+                    return res_surg
+                safe_text = surg_text
         # Fallback 1: keep body <tg-emoji> and button style; only strip button icon_custom_emoji_id
         if reply_markup:
             fb0_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=False)
@@ -3195,6 +3326,20 @@ def edit_message(chat_id, message_id, text, reply_markup=None, parse_mode="HTML"
         return send_message(chat_id, text, reply_markup=reply_markup, parse_mode=parse_mode)
     if res.get("error_code") == 400:
         print(f"[editMessageText 400] chat={chat_id} msg={message_id} err={desc} -> retrying fallback", flush=True)
+        # Surgical fallback for DOCUMENT_INVALID: identify & strip ONLY bad emoji IDs so valid ones stay!
+        if "DOCUMENT_INVALID" in desc.upper():
+            bad_ids = _validate_custom_emoji_ids(_extract_custom_emoji_ids(text, reply_markup))
+            if bad_ids:
+                print(f"[editMessageText] stripped invalid custom emoji IDs: {sorted(bad_ids)}", flush=True)
+                surg_text = _truncate_tg_text(text)
+                surg_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=False, strip_style=False) if reply_markup else None
+                surg = {"chat_id": chat_id, "message_id": message_id, "text": surg_text, "parse_mode": parse_mode, "disable_web_page_preview": True}
+                if surg_rm:
+                    surg["reply_markup"] = surg_rm
+                res_surg = api_call("editMessageText", surg)
+                if res_surg.get("ok") or "message is not modified" in str(res_surg.get("description", "")).lower():
+                    return res_surg
+                safe_text = surg_text
         # Fallback 1: keep body <tg-emoji> and button style; only strip button icon_custom_emoji_id
         if reply_markup:
             fb0_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=False)
@@ -3243,10 +3388,7 @@ def edit_message(chat_id, message_id, text, reply_markup=None, parse_mode="HTML"
                 }
                 if fb3_rm:
                     fb3["reply_markup"] = fb3_rm
-                res3 = api_call("editMessageText", fb3)
-                if res3.get("ok") or "message is not modified" in str(res3.get("description", "")).lower():
-                    return res3
-                return send_message(chat_id, text, reply_markup=reply_markup, parse_mode=parse_mode)
+                return api_call("editMessageText", fb3)
             return res2
         return res1
     return res
@@ -6156,7 +6298,7 @@ def system_settings_keyboard():
          {"text": "OTP Status", "icon_custom_emoji_id": "5190447043545438788", "callback_data": "otp_status", "style": "success"}],
         [{"text": "Total Balance", "icon_custom_emoji_id": "5190576863226933563", "callback_data": "total_balance", "style": "success"},
          {"text": "Low Stock Alert", "icon_custom_emoji_id": "5336944168944047463", "callback_data": "low_stock_alert", "style": "danger"}],
-        [{"text": "Back", "icon_custom_emoji_id": "5267490665117275166", "callback_data": "back_to_admin", "style": "danger"}]
+        [{"text": "Back", "icon_custom_emoji_id": "5267490665117275176", "callback_data": "back_to_admin", "style": "danger"}]
     ]}
 
 def settings_keyboard():
@@ -9695,7 +9837,7 @@ def expire_previous_number(chat_id, current_msg_id=None, return_to_stock=False):
         if current_msg_id is None or prev_msg_id != current_msg_id:
             kb = [[{"text": "Number Expired ⏰", "icon_custom_emoji_id": "5336997731481193790", "callback_data": "ignore", "style": "danger"}]]
             try:
-                edit_message(chat_id, prev_msg_id, "ㅤ\n", reply_markup={"inline_keyboard": kb})
+                edit_message(chat_id, prev_msg_id, render_body_text("⏰ <b>Number Expired</b>"), reply_markup={"inline_keyboard": kb})
             except:
                 pass
         del user_active_sessions[chat_id]
@@ -9732,7 +9874,7 @@ def _evict_number_from_other_sessions(nums: list, new_owner_id: int):
                 try:
                     prev_mid = sess.get("msg_id")
                     if prev_mid:
-                        edit_message(uid, prev_mid, "ㅤ\n",
+                        edit_message(uid, prev_mid, render_body_text("⏰ <b>Number Expired</b>"),
                             reply_markup={"inline_keyboard": [[
                                 {"text": "Number Expired ⏰",
                                  "icon_custom_emoji_id": "5336997731481193790",
@@ -11564,7 +11706,7 @@ def _handle_callback_inner(call):
             edit_message(chat_id, msg_id, render_body_text(final_msg), reply_markup={"inline_keyboard": kb})
 
         except Exception as e:
-            edit_message(chat_id, msg_id, render_body_text(f"❌ Error: {e}"), reply_markup={"inline_keyboard": [[{"text": "Back", "icon_custom_emoji_id": "5267490665117275276", "callback_data": "lb_main", "style": "danger"}]]})
+            edit_message(chat_id, msg_id, render_body_text(f"❌ Error: {e}"), reply_markup={"inline_keyboard": [[{"text": "Back", "icon_custom_emoji_id": "5267490665117275176", "callback_data": "lb_main", "style": "danger"}]]})
         answer_callback(call["id"])
 
     elif data == "wh_noop":
@@ -12413,7 +12555,7 @@ def _handle_callback_inner(call):
         user_states[chat_id] = "wait_for_fw_channel_link"
         temp_data[chat_id] = {"msg_id": msg_id}
         cur = bot_settings.get("fw_channel_link", "") or "Not set"
-        edit_message(chat_id, msg_id, render_body_text(f"📝 Send the Channel link for OTP forward message:\n\nCurrent: <code>{cur}</code>"), reply_markup={"inline_keyboard": [[{"text": "Cancel", "icon_custom_emoji_id": "5267490665117275166", "callback_data": "manage_otp_groups", "style": "danger"}]]})
+        edit_message(chat_id, msg_id, render_body_text(f"📝 Send the Channel link for OTP forward message:\n\nCurrent: <code>{cur}</code>"), reply_markup={"inline_keyboard": [[{"text": "Cancel", "icon_custom_emoji_id": "5267490665117275176", "callback_data": "manage_otp_groups", "style": "danger"}]]})
 
     elif data == "manage_panels":
         api_count = len([p for p in bot_settings["panels"] if p.get("type") == "API Panel"])
@@ -15440,6 +15582,7 @@ def main():
         BOT_USERNAME = res["result"]["username"]
         BOT_NAME = res["result"].get("first_name", BOT_USERNAME)
         print(f"🤖 Bot is starting... @{BOT_USERNAME} (owner={OWNER_ID})", flush=True)
+        threading.Thread(target=_audit_all_custom_emoji_ids, daemon=True, name="emoji-check").start()
     else:
         _tok_prefix = TOKEN[:4] if len(TOKEN) >= 4 else TOKEN
         print(
