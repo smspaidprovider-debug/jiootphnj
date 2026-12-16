@@ -3835,8 +3835,10 @@ def _svc_display_name(service_key: str) -> str:
         return "Service"
     up = str(service_key).strip().upper()
     entry = _DEFAULT_SERVICE_EMOJIS.get(up)
-    if entry and entry.get("name"):
-        return entry["name"]
+    if isinstance(entry, (tuple, list)) and entry and entry[0]:
+        return str(entry[0])
+    if isinstance(entry, dict) and entry.get("name"):
+        return str(entry["name"])
     s = str(service_key).strip()
     if s.isupper() and len(s) > 3:
         return s.capitalize()
@@ -7829,7 +7831,8 @@ def handle_message(msg):
     except Exception as _hm_exc:
         try:
             cid = msg.get("chat", {}).get("id", "?")
-            print(f"[handle_message ERROR] chat={cid} | {type(_hm_exc).__name__}: {_hm_exc}")
+            print(f"[handle_message ERROR] chat={cid} | {type(_hm_exc).__name__}: {_hm_exc}", flush=True)
+            traceback.print_exc()
         except Exception:
             pass
 
