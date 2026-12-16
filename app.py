@@ -761,7 +761,7 @@ def _ivasms_api_get(api_key, endpoint, params=None, timeout=15):
         "Accept": "application/json",
     }
     url = f"{IVASMS_BASE_URL}/{endpoint.lstrip('/')}"
-    res = requests.get(url, headers=headers, params=params or {}, timeout=timeout)
+    res = _get_session().get(url, headers=headers, params=params or {}, timeout=timeout)
     try:
         resp_data = res.json()
     except Exception:
@@ -1895,8 +1895,60 @@ def _build_bulk_qty_ui(uid: int, service: str, country: str):
     return txt, {"inline_keyboard": kb}
 
 
+def _parallel_fetch_api_numbers(fetch_one_fn, range_key_pairs, target_count: int, max_workers: int = 8):
+    """Fetch up to target_count numbers concurrently across range/key pairs so
+    Get Number and Bulk Number finish in 1-2 waves instead of serial 1-by-1 HTTP waits."""
+    nums = []
+    seen = set()
+    if not range_key_pairs or target_count <= 0:
+        return nums
+    pairs = list(range_key_pairs)
+    random.shuffle(pairs)
+    workers = min(max_workers, max(1, target_count))
+    if workers <= 1:
+        # Fast path for single number: try sequentially with short timeout
+        max_att = min(len(pairs), 6)
+        for idx in range(max_att):
+            fn = fetch_one_fn(*pairs[idx])
+            if fn and fn not in seen:
+                seen.add(fn)
+                nums.append(fn)
+                break
+        return nums
+
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    max_waves = max(4, (target_count // workers) + 3)
+    pair_cursor = 0
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for _wave in range(max_waves):
+            need = target_count - len(nums)
+            if need <= 0:
+                break
+            batch_size = min(need + (2 if need > 1 else 0), workers * 2)
+            futs = []
+            for _ in range(batch_size):
+                p = pairs[pair_cursor % len(pairs)]
+                pair_cursor += 1
+                futs.append(pool.submit(fetch_one_fn, *p))
+            got_in_wave = 0
+            for fut in as_completed(futs):
+                try:
+                    fn = fut.result()
+                except Exception:
+                    fn = None
+                if fn and fn not in seen:
+                    seen.add(fn)
+                    nums.append(fn)
+                    got_in_wave += 1
+                    if len(nums) >= target_count:
+                        break
+            if got_in_wave == 0:
+                break
+    return nums[:target_count]
+
+
 def _pull_bulk_numbers(chat_id: int, service: str, country: str, qty: int):
-    """Pull `qty` numbers atomically from local stock or API panels (Voltx/STEX/iVASMS)."""
+    """Pull `qty` numbers atomically from local stock or API panels (Voltx/STEX/iVASMS/MK Network)."""
     fetched = []
     with number_batches_lock:
         avail = []
@@ -1936,37 +1988,29 @@ def _pull_bulk_numbers(chat_id: int, service: str, country: str, qty: int):
 
     if fetched:
         save_db()
-        for b_id in affected:
-            _fs_sync_batch(b_id)
+        if affected:
+            _aff_copy = list(affected)
+            threading.Thread(target=lambda: [_fs_sync_batch(bid) for bid in _aff_copy], daemon=True).start()
         return fetched
 
-    # API fallback (Voltx -> STEX -> iVASMS)
+    # Parallel API fallback (Voltx -> STEX -> iVASMS -> MK Network)
     def _api_bulk(base_url, api_keys, srv_data, assigned_dict):
-        nums = []
         if not (srv_data and api_keys):
-            return nums
-        ranges = list(srv_data)
-        random.shuffle(ranges)
-        max_att = max(qty * 3, len(ranges) * len(api_keys))
-        attempts = 0
-        r_idx = 0
-        while len(nums) < qty and attempts < max_att and ranges:
-            t_range = ranges[r_idx % len(ranges)]
-            r_idx += 1
-            for api_key in api_keys:
-                attempts += 1
-                try:
-                    res = requests.post(f"{base_url}/getnum", headers={"mauthapi": api_key}, json={"rid": t_range}, timeout=10)
-                    rd = res.json()
-                    if rd.get("meta", {}).get("code") == 200 and "data" in rd:
-                        fn = str(rd["data"].get("full_number") or rd["data"].get("no_plus_number") or "").replace("+", "").strip()
-                        if fn and fn not in nums:
-                            nums.append(fn)
-                            assigned_dict[fn] = chat_id
-                            break
-                except Exception:
-                    continue
-        return nums
+            return []
+        pairs = [(r, k) for r in srv_data for k in api_keys]
+        def _one(t_range, api_key):
+            try:
+                res = _get_session().post(f"{base_url}/getnum", headers={"mauthapi": api_key}, json={"rid": t_range}, timeout=7)
+                rd = res.json()
+                if rd.get("meta", {}).get("code") == 200 and "data" in rd:
+                    fn = str(rd["data"].get("full_number") or rd["data"].get("no_plus_number") or "").replace("+", "").strip()
+                    if fn:
+                        assigned_dict[fn] = chat_id
+                        return fn
+            except Exception:
+                pass
+            return None
+        return _parallel_fetch_api_numbers(_one, pairs, qty, max_workers=8)
 
     v_srv = bot_settings.get("voltx_services", {}).get(service, {}).get(country)
     v_keys = bot_settings.get("voltx_keys", [])
@@ -1993,7 +2037,7 @@ def _pull_bulk_numbers(chat_id: int, service: str, country: str, qty: int):
                         rng_clean = str(target_range).strip()
                         if rng_clean and rng_clean.upper() not in ("ALL", "*"):
                             params["range_name"] = rng_clean
-                        st_code, resp_data = _ivasms_api_get(api_key, "numbers", params=params, timeout=12)
+                        st_code, resp_data = _ivasms_api_get(api_key, "numbers", params=params, timeout=8)
                         if st_code == 200 and resp_data.get("success") and resp_data.get("data"):
                             pool = [re.sub(r'[^\d]', '', str(it.get("number", ""))) for it in resp_data["data"] if it.get("number")]
                             free = [n for n in pool if n and n not in busy and n not in fetched]
@@ -2011,27 +2055,13 @@ def _pull_bulk_numbers(chat_id: int, service: str, country: str, qty: int):
         mk_srv = bot_settings.get("mknetwork_services", {}).get(service, {}).get(country)
         mk_keys = bot_settings.get("mknetwork_keys", [])
         if mk_srv and mk_keys:
-            ranges = list(mk_srv)
-            random.shuffle(ranges)
-            max_att = max(qty * 3, len(ranges) * len(mk_keys))
-            attempts = 0
-            r_idx = 0
-            while len(fetched) < qty and attempts < max_att and ranges:
-                t_range = ranges[r_idx % len(ranges)]
-                r_idx += 1
-                got_one = False
-                for api_key in mk_keys:
-                    attempts += 1
-                    try:
-                        fn = _mknetwork_reserve_number(api_key, t_range, chat_id, service=service, country=country, timeout=12)
-                        if fn and fn not in fetched:
-                            fetched.append(fn)
-                            got_one = True
-                            break
-                    except Exception:
-                        continue
-                if not got_one and attempts >= len(ranges) * len(mk_keys) and not fetched:
-                    break
+            pairs = [(r, k) for r in mk_srv for k in mk_keys]
+            def _mk_one(t_range, api_key):
+                try:
+                    return _mknetwork_reserve_number(api_key, t_range, chat_id, service=service, country=country, timeout=7)
+                except Exception:
+                    return None
+            fetched = _parallel_fetch_api_numbers(_mk_one, pairs, qty, max_workers=8)
     return fetched
 
 
@@ -2061,12 +2091,6 @@ def _execute_bulk_generation(chat_id: int, service: str, country: str, qty: int,
     user_cooldowns[chat_id] = now
     total_assigned_stats += len(nums)
 
-    if msg_id_to_delete:
-        try:
-            delete_message(chat_id, msg_id_to_delete)
-        except Exception:
-            pass
-
     active_min = max(1, int(bot_settings.get("bulk_active_minutes", 60) or 60))
     rate_val = _get_batch_price(service, country)
     _, rate_spaced = _bulk_rate_texts(service, country)
@@ -2085,8 +2109,23 @@ def _execute_bulk_generation(chat_id: int, service: str, country: str, qty: int,
     }
     with bulk_sessions_lock:
         bulk_sessions[bulk_id] = sess
-    _bulk_save_session(sess)
-    at_log_number(chat_id, nums, service, country)
+
+    # Run DB persist, history log, and old-menu cleanup off the critical send path
+    def _bulk_bg_cleanup():
+        try:
+            _bulk_save_session(sess)
+        except Exception:
+            pass
+        try:
+            at_log_number(chat_id, nums, service, country)
+        except Exception:
+            pass
+        if msg_id_to_delete:
+            try:
+                delete_message(chat_id, msg_id_to_delete)
+            except Exception:
+                pass
+    threading.Thread(target=_bulk_bg_cleanup, daemon=True).start()
 
     svc_upper = _svc_display_name(service).upper()
     country_upper = str(country).upper()
@@ -2261,59 +2300,50 @@ def load_db():
 
 def save_local_db():
     import json as _json
-    # Persist everything, including premium_flags/premium_apps — see the
-    # matching note in load_db() for why those must not be skipped.
-    SKIP = set()
+    # Serialize JSON snapshots OUTSIDE db_lock so concurrent reads (get_user,
+    # is_user_banned, Get Number, Bulk Number) never stall waiting on JSON dumps!
+    rows_to_upsert = []
+    for k, v in list(bot_settings.items()):
+        try:
+            serialised = _json.dumps(v)
+            rows_to_upsert.append((k, serialised, serialised))
+        except Exception:
+            pass
+    try:
+        with number_batches_lock:
+            nb_json = _json.dumps(number_batches)
+        rows_to_upsert.append(("__number_batches__", nb_json, nb_json))
+    except Exception:
+        pass
+    try:
+        ses_json = _json.dumps({str(k): v for k, v in list(user_active_sessions.items())})
+        rows_to_upsert.append(("__user_sessions__", ses_json, ses_json))
+    except Exception:
+        pass
+    try:
+        st_json = _json.dumps({"uploaded": total_uploaded_stats, "assigned": total_assigned_stats})
+        rows_to_upsert.append(("__stats__", st_json, st_json))
+    except Exception:
+        pass
+    try:
+        _tw_sec = bot_settings.get("traffic_window", 60) * 60
+        _now = time.time()
+        rt_snapshot = [e for e in list(recent_traffic) if _now - e.get("time", 0) <= _tw_sec]
+        rt_json = _json.dumps(rt_snapshot)
+        rows_to_upsert.append(("__recent_traffic__", rt_json, rt_json))
+    except Exception:
+        pass
+
     with db_lock:
         conn = get_db_conn()
-        for k, v in bot_settings.items():
-            if k in SKIP:
-                continue
-            try:
-                serialised = _json.dumps(v)
-                conn.execute(
-                    "INSERT INTO bot_settings_store (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=?",
-                    (k, serialised, serialised)
-                )
-            except Exception:
-                pass
-        # Save number_batches so uploaded numbers survive bot restarts
-        try:
-            nb_json = _json.dumps(number_batches)
-            conn.execute("INSERT INTO bot_settings_store (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=?",
-                         ("__number_batches__", nb_json, nb_json))
-        except Exception:
-            pass
-        # Save user_active_sessions so "Add CC / Change Number" buttons still
-        # work after a bot restart — without this, any restart wipes all sessions
-        # and users get "Session expired" on their existing number cards.
-        try:
-            # Convert int keys to str for JSON serialisation; restored as int below.
-            ses_json = _json.dumps({str(k): v for k, v in user_active_sessions.items()})
-            conn.execute("INSERT INTO bot_settings_store (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=?",
-                         ("__user_sessions__", ses_json, ses_json))
-        except Exception:
-            pass
-        # Stats (uploaded/assigned counts)
-        try:
-            st_json = _json.dumps({"uploaded": total_uploaded_stats, "assigned": total_assigned_stats})
-            conn.execute("INSERT INTO bot_settings_store (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=?",
-                         ("__stats__", st_json, st_json))
-        except Exception:
-            pass
-        # Save recent_traffic so OTP history survives restarts
-        try:
-            _tw_sec = bot_settings.get("traffic_window", 60) * 60
-            _now = time.time()
-            # Only save entries within the window (no point saving stale data)
-            rt_snapshot = [e for e in recent_traffic if _now - e.get("time", 0) <= _tw_sec]
-            rt_json = _json.dumps(rt_snapshot)
-            conn.execute("INSERT INTO bot_settings_store (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=?",
-                         ("__recent_traffic__", rt_json, rt_json))
-        except Exception:
-            pass
+        if rows_to_upsert:
+            conn.executemany(
+                "INSERT INTO bot_settings_store (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=?",
+                rows_to_upsert,
+            )
         conn.commit()
         conn.close()
+
     # Write users.txt for backup/export
     try:
         with db_lock:
@@ -2333,7 +2363,7 @@ _save_db_running = threading.Event()
 _save_db_dirty = threading.Event()
 
 def save_db():
-    """Fire-and-forget DB save with dirty-retry so concurrent mutations are never lost."""
+    """Fire-and-forget DB save with short coalescing & dirty-retry so concurrent mutations are fast and never lost."""
     _save_db_dirty.set()
     if _save_db_running.is_set():
         return  # active saver will loop and pick up _save_db_dirty
@@ -2347,6 +2377,7 @@ def save_db():
                     _firebase_sync.mark_dirty()
                 if not _save_db_dirty.is_set():
                     break
+                time.sleep(0.4)
         finally:
             _save_db_running.clear()
             if _save_db_dirty.is_set():
@@ -9832,14 +9863,15 @@ def expire_previous_number(chat_id, current_msg_id=None, return_to_stock=False):
 
         save_db()
 
-        # Only show "Number Expired" on a DIFFERENT old message.
-        # If same message (e.g. Change Number), we're about to overwrite it — skip.
+        # Only show "Number Expired" on a DIFFERENT old message — run Telegram edit async so Get Number never waits!
         if current_msg_id is None or prev_msg_id != current_msg_id:
             kb = [[{"text": "Number Expired ⏰", "icon_custom_emoji_id": "5336997731481193790", "callback_data": "ignore", "style": "danger"}]]
-            try:
-                edit_message(chat_id, prev_msg_id, render_body_text("⏰ <b>Number Expired</b>"), reply_markup={"inline_keyboard": kb})
-            except:
-                pass
+            def _edit_expired(cid=chat_id, mid=prev_msg_id, markup={"inline_keyboard": kb}):
+                try:
+                    edit_message(cid, mid, render_body_text("⏰ <b>Number Expired</b>"), reply_markup=markup)
+                except Exception:
+                    pass
+            threading.Thread(target=_edit_expired, daemon=True).start()
         del user_active_sessions[chat_id]
 
 def _evict_number_from_other_sessions(nums: list, new_owner_id: int):
@@ -9852,6 +9884,7 @@ def _evict_number_from_other_sessions(nums: list, new_owner_id: int):
         str(n).replace("+", "").replace(" ", "").replace("-", "").strip()
         for n in nums
     ]
+    to_edit = []
     for uid in list(user_active_sessions.keys()):
         if uid == new_owner_id:
             continue
@@ -9870,19 +9903,23 @@ def _evict_number_from_other_sessions(nums: list, new_owner_id: int):
             if remaining:
                 user_active_sessions[uid]["nums"] = remaining
             else:
-                # All numbers taken — end that session silently
+                prev_mid = sess.get("msg_id")
+                if prev_mid:
+                    to_edit.append((uid, prev_mid))
+                user_active_sessions.pop(uid, None)
+    if to_edit:
+        def _notify_evicted(items=to_edit):
+            kb = {"inline_keyboard": [[
+                {"text": "Number Expired ⏰",
+                 "icon_custom_emoji_id": "5336997731481193790",
+                 "callback_data": "ignore", "style": "danger"}
+            ]]}
+            for u, mid in items:
                 try:
-                    prev_mid = sess.get("msg_id")
-                    if prev_mid:
-                        edit_message(uid, prev_mid, render_body_text("⏰ <b>Number Expired</b>"),
-                            reply_markup={"inline_keyboard": [[
-                                {"text": "Number Expired ⏰",
-                                 "icon_custom_emoji_id": "5336997731481193790",
-                                 "callback_data": "ignore", "style": "danger"}
-                            ]]})
+                    edit_message(u, mid, render_body_text("⏰ <b>Number Expired</b>"), reply_markup=kb)
                 except Exception:
                     pass
-                user_active_sessions.pop(uid, None)
+        threading.Thread(target=_notify_evicted, daemon=True).start()
 
 # ==========================================
 # Callback Query Handler
@@ -13362,10 +13399,12 @@ def _handle_callback_inner(call):
         
 
         user_cooldowns[chat_id] = now
-        
-        # expire_previous_number is called AFTER successful fetch below
 
-
+        # Immediately clear Telegram's loading spinner in background so UI feels instant
+        _cb_id_fast = call.get("id")
+        if _cb_id_fast and _cb_id_fast != "internal":
+            _tl.cb_answered = True
+            threading.Thread(target=lambda cid=_cb_id_fast: api_call("answerCallbackQuery", {"callback_query_id": cid}, _retry=1, _timeout=5), daemon=True).start()
 
         parts = data.split("_", 3)
         service = parts[2] if len(parts) > 2 else ""
@@ -13413,44 +13452,30 @@ def _handle_callback_inner(call):
                         if not n_obj.get("exhausted") and chat_id not in n_obj.get("used_by", []):
                             available_indices.append((b_id, idx))
 
-        # IF NO LOCAL STOCK, Check Voltx, then STEX, then iVASMS Services
+        # IF NO LOCAL STOCK, Check Voltx, then STEX, then iVASMS, then MK Network (in parallel!)
         fetched_nums = []
         _used_api_source = None
         if not available_indices:
             wanted_count = max(1, bot_settings.get("num_req", 1))
 
             def _fetch_from_api(base_url, api_keys, srv_data, assigned_dict):
-                """Try to fetch wanted_count numbers from any API (Voltx or STEX)."""
-                nums = []
+                """Fetch wanted_count numbers concurrently from Voltx or STEX with keep-alive."""
                 if not (srv_data and len(srv_data) > 0 and api_keys):
-                    return nums
-                ranges_to_try = list(srv_data)
-                random.shuffle(ranges_to_try)
-                attempts = 0
-                max_att = max(wanted_count * len(api_keys) * 3, len(ranges_to_try) * len(api_keys))
-                range_idx = 0
-                while len(nums) < wanted_count and attempts < max_att and ranges_to_try:
-                    target_range = ranges_to_try[range_idx % len(ranges_to_try)]
-                    range_idx += 1
-                    got_one = False
-                    for api_key in api_keys:
-                        attempts += 1
-                        try:
-                            headers = {"mauthapi": api_key}
-                            res = requests.post(f"{base_url}/getnum", headers=headers, json={"rid": target_range}, timeout=10)
-                            resp_data = res.json()
-                            if resp_data.get("meta", {}).get("code") == 200 and "data" in resp_data:
-                                full_num = str(resp_data["data"].get("full_number") or resp_data["data"].get("no_plus_number") or "").replace("+", "").strip()
-                                if full_num and full_num not in nums:
-                                    nums.append(full_num)
-                                    assigned_dict[full_num] = chat_id
-                                    got_one = True
-                                    break
-                        except Exception:
-                            continue
-                    if not got_one and attempts >= max_att:
-                        break
-                return nums
+                    return []
+                pairs = [(r, k) for r in srv_data for k in api_keys]
+                def _one(target_range, api_key):
+                    try:
+                        res = _get_session().post(f"{base_url}/getnum", headers={"mauthapi": api_key}, json={"rid": target_range}, timeout=7)
+                        resp_data = res.json()
+                        if resp_data.get("meta", {}).get("code") == 200 and "data" in resp_data:
+                            full_num = str(resp_data["data"].get("full_number") or resp_data["data"].get("no_plus_number") or "").replace("+", "").strip()
+                            if full_num:
+                                assigned_dict[full_num] = chat_id
+                                return full_num
+                    except Exception:
+                        pass
+                    return None
+                return _parallel_fetch_api_numbers(_one, pairs, wanted_count, max_workers=min(6, wanted_count))
 
             def _fetch_from_ivasms(api_keys, srv_data, count_needed):
                 """Fetch assigned numbers from iVASMS GET /numbers (cached briefly to respect 10 req/min)."""
@@ -13488,7 +13513,7 @@ def _handle_callback_inner(call):
                                 rng_clean = str(target_range).strip()
                                 if rng_clean and rng_clean.upper() not in ("ALL", "*"):
                                     params["range_name"] = rng_clean
-                                st_code, resp_data = _ivasms_api_get(api_key, "numbers", params=params, timeout=12)
+                                st_code, resp_data = _ivasms_api_get(api_key, "numbers", params=params, timeout=8)
                                 if st_code == 200 and resp_data.get("success") and resp_data.get("data"):
                                     pool_nums = [
                                         re.sub(r'[^\d]', '', str(item.get("number", "")))
@@ -13497,10 +13522,9 @@ def _handle_callback_inner(call):
                                     ]
                                     pool_nums = [n for n in pool_nums if n]
                                     last_page = int((resp_data.get("pagination") or {}).get("last_page", 1) or 1)
-                                    # If multiple pages exist and first page is busy/exhausted, grab one random page too
                                     if last_page > 1 and all((n in busy_nums or n in prev_sess_nums) for n in pool_nums):
                                         rand_p = random.randint(2, min(last_page, 10))
-                                        st2, r2 = _ivasms_api_get(api_key, "numbers", params={**params, "page": rand_p}, timeout=12)
+                                        st2, r2 = _ivasms_api_get(api_key, "numbers", params={**params, "page": rand_p}, timeout=8)
                                         if st2 == 200 and r2.get("success") and r2.get("data"):
                                             extra = [
                                                 re.sub(r'[^\d]', '', str(item.get("number", "")))
@@ -13554,38 +13578,23 @@ def _handle_callback_inner(call):
                     _used_api_source = "ivasms"
                     total_assigned_stats += len(fetched_nums)
 
-            # If iVASMS gave nothing, try MK NETWORK API v3
+            # If iVASMS gave nothing, try MK NETWORK API v3 (parallel!)
             if not fetched_nums:
                 mk_srv_data = bot_settings.get("mknetwork_services", {}).get(service, {}).get(country)
                 mk_keys = bot_settings.get("mknetwork_keys", [])
                 if mk_srv_data and mk_keys:
-                    mk_ranges = list(mk_srv_data)
-                    random.shuffle(mk_ranges)
-                    mk_att = 0
-                    mk_max_att = max(wanted_count * 3, len(mk_ranges) * len(mk_keys))
-                    mk_ridx = 0
-                    while len(fetched_nums) < wanted_count and mk_att < mk_max_att and mk_ranges:
-                        t_rng = mk_ranges[mk_ridx % len(mk_ranges)]
-                        mk_ridx += 1
-                        got_one = False
-                        for api_key in mk_keys:
-                            mk_att += 1
-                            try:
-                                fn = _mknetwork_reserve_number(api_key, t_rng, chat_id, service=service, country=country, timeout=12)
-                                if fn and fn not in fetched_nums:
-                                    fetched_nums.append(fn)
-                                    got_one = True
-                                    break
-                            except Exception:
-                                continue
-                        if not got_one and mk_att >= len(mk_ranges) * len(mk_keys) and not fetched_nums:
-                            break
+                    pairs = [(r, k) for r in mk_srv_data for k in mk_keys]
+                    def _mk_gc_one(t_rng, api_key):
+                        try:
+                            return _mknetwork_reserve_number(api_key, t_rng, chat_id, service=service, country=country, timeout=7)
+                        except Exception:
+                            return None
+                    fetched_nums = _parallel_fetch_api_numbers(_mk_gc_one, pairs, wanted_count, max_workers=min(6, wanted_count))
                 if fetched_nums:
                     _used_api_source = "mknetwork"
                     total_assigned_stats += len(fetched_nums)
 
             if not fetched_nums:
-                answer_callback(call["id"])
                 edit_message(chat_id, msg_id, render_body_text("❌ <b>Number out of stock!</b>\n\nPlease try again later."), reply_markup={"inline_keyboard": [[{"text": "🔄 Try Again", "icon_custom_emoji_id": "5370715282044100355", "callback_data": "get_number", "style": "primary"}, {"text": "Close", "icon_custom_emoji_id": "5420130255174145507", "callback_data": "close_msg", "style": "danger"}]]})
                 return
         else:
@@ -13623,11 +13632,11 @@ def _handle_callback_inner(call):
                         affected_batches_gc.discard(b_id)
 
             save_db()
-            for b_id in affected_batches_gc:
-                _fs_sync_batch(b_id)
+            if affected_batches_gc:
+                _aff_gc = list(affected_batches_gc)
+                threading.Thread(target=lambda: [_fs_sync_batch(bid) for bid in _aff_gc], daemon=True).start()
 
             if not fetched_nums:
-                answer_callback(call["id"])
                 edit_message(chat_id, msg_id, render_body_text("❌ <b>Number out of stock!</b>\n\nPlease try again later."), reply_markup={"inline_keyboard": [[{"text": "🔄 Try Again", "icon_custom_emoji_id": "5370715282044100355", "callback_data": "get_number", "style": "primary"}, {"text": "Close", "icon_custom_emoji_id": "5420130255174145507", "callback_data": "close_msg", "style": "danger"}]]})
                 return
 
@@ -13645,7 +13654,6 @@ def _handle_callback_inner(call):
         kb.append([{"text": "🔄 Change Number", "callback_data": f"c_n_{service}_{country}"}])
         kb.append([{"text": "🔗 OTP Group", "url": bot_settings["otp_link"]}])
 
-        at_log_number(chat_id, fetched_nums, service, country)   # [admin-tools] history
         expire_previous_number(chat_id, current_msg_id=msg_id)
         _evict_number_from_other_sessions(fetched_nums, chat_id)
         try:
@@ -13655,6 +13663,7 @@ def _handle_callback_inner(call):
             num_msg_res = send_message(chat_id, header_txt, reply_markup={"inline_keyboard": kb})
             if num_msg_res and "result" in num_msg_res:
                 user_active_sessions[chat_id] = {"msg_id": num_msg_res["result"]["message_id"], "nums": fetched_nums, "service": service, "country": country, "cc_on": _cc_pref, "assigned_at": time.time(), **({"api_source": _used_api_source} if _used_api_source else {})}
+        threading.Thread(target=at_log_number, args=(chat_id, fetched_nums, service, country), daemon=True).start()
 
     elif data.startswith("ouinfo_"):
         if not is_admin(call["from"]["id"]):
