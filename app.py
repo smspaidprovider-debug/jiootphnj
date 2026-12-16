@@ -2942,10 +2942,6 @@ def api_call(method, payload=None, _retry=3, _timeout=10, _session=None):
             return {}
     return {}
 
-_tg_strip_custom_emoji = False
-_tg_strip_btn_style = False
-
-
 def _strip_tg_emojis(txt: str) -> str:
     if not isinstance(txt, str):
         return txt
@@ -2974,7 +2970,7 @@ def _trim_cb_data(val: str) -> str:
     return raw[:64].decode("utf-8", errors="ignore")
 
 
-def _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=False, strip_copy_text=False):
+def _clean_reply_markup_copy(reply_markup, strip_emoji=False, strip_style=False, strip_copy_text=False):
     if not isinstance(reply_markup, dict):
         return reply_markup
     import copy
@@ -3015,26 +3011,9 @@ def _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=False, 
     return rm
 
 
-def _learn_tg_400_capabilities(desc: str, stage: int):
-    global _tg_strip_custom_emoji, _tg_strip_btn_style
-    d = str(desc or "").upper()
-    if any(k in d for k in ("CUSTOM_EMOJI", "DOCUMENT_INVALID", "EMOJI_INVALID")):
-        _tg_strip_custom_emoji = True
-    if any(k in d for k in ("STYLE", "BUTTON_TYPE_INVALID")):
-        if stage >= 1:
-            _tg_strip_btn_style = True
-        else:
-            _tg_strip_custom_emoji = True
-
-
 def send_message(chat_id, text, reply_markup=None, parse_mode="HTML"):
-    global _tg_strip_custom_emoji, _tg_strip_btn_style
-    safe_text = _truncate_tg_text(_strip_tg_emojis(text) if _tg_strip_custom_emoji else text)
-    init_rm = (
-        _clean_reply_markup_copy(reply_markup, strip_emoji=_tg_strip_custom_emoji, strip_style=_tg_strip_btn_style)
-        if reply_markup and (_tg_strip_custom_emoji or _tg_strip_btn_style)
-        else _clean_reply_markup_copy(reply_markup, strip_emoji=False, strip_style=False) if reply_markup else None
-    )
+    safe_text = _truncate_tg_text(text)
+    init_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=False, strip_style=False) if reply_markup else None
     payload = {"chat_id": chat_id, "text": safe_text, "parse_mode": parse_mode, "disable_web_page_preview": True}
     if init_rm:
         payload["reply_markup"] = init_rm
@@ -3043,8 +3022,17 @@ def send_message(chat_id, text, reply_markup=None, parse_mode="HTML"):
         return res
     if res.get("error_code") == 400:
         desc0 = str(res.get("description", ""))
-        _learn_tg_400_capabilities(desc0, stage=0)
         print(f"[sendMessage 400] chat={chat_id} err={desc0} -> retrying fallback", flush=True)
+        # Fallback 1: keep body <tg-emoji> and button style; only strip button icon_custom_emoji_id
+        if reply_markup:
+            fb0_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=False)
+            fb0 = {"chat_id": chat_id, "text": safe_text, "parse_mode": parse_mode, "disable_web_page_preview": True}
+            if fb0_rm:
+                fb0["reply_markup"] = fb0_rm
+            res0 = api_call("sendMessage", fb0)
+            if res0.get("ok"):
+                return res0
+        # Fallback 2: strip <tg-emoji> from text + button icons, keep button style
         fb1_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=False) if reply_markup else None
         fb1 = {
             "chat_id": chat_id,
@@ -3056,10 +3044,9 @@ def send_message(chat_id, text, reply_markup=None, parse_mode="HTML"):
             fb1["reply_markup"] = fb1_rm
         res1 = api_call("sendMessage", fb1)
         if res1.get("ok"):
-            _tg_strip_custom_emoji = True
             return res1
         if res1.get("error_code") == 400:
-            _learn_tg_400_capabilities(str(res1.get("description", "")), stage=1)
+            # Fallback 3: also strip button style
             fb2_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=True) if reply_markup else None
             fb2 = {
                 "chat_id": chat_id,
@@ -3071,10 +3058,9 @@ def send_message(chat_id, text, reply_markup=None, parse_mode="HTML"):
                 fb2["reply_markup"] = fb2_rm
             res2 = api_call("sendMessage", fb2)
             if res2.get("ok"):
-                _tg_strip_custom_emoji = True
-                _tg_strip_btn_style = True
                 return res2
             if res2.get("error_code") == 400:
+                # Fallback 4: plain text + strip copy_text
                 fb3_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=True, strip_copy_text=True) if reply_markup else None
                 fb3 = {
                     "chat_id": chat_id,
@@ -3168,18 +3154,31 @@ def send_otp_message(chat_id, text, reply_markup=None, parse_mode="HTML", _attem
 
 
 def send_photo(chat_id, photo_url_or_file_id, caption="", reply_markup=None, parse_mode="HTML"):
-    payload = {"chat_id": chat_id, "photo": photo_url_or_file_id, "caption": caption, "parse_mode": parse_mode}
-    if reply_markup: payload["reply_markup"] = reply_markup
-    return api_call("sendPhoto", payload)
+    safe_cap = _truncate_tg_text(caption, limit=1020)
+    init_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=False, strip_style=False) if reply_markup else None
+    payload = {"chat_id": chat_id, "photo": photo_url_or_file_id, "caption": safe_cap, "parse_mode": parse_mode}
+    if init_rm:
+        payload["reply_markup"] = init_rm
+    res = api_call("sendPhoto", payload)
+    if res.get("ok"):
+        return res
+    if res.get("error_code") == 400:
+        fb = {"chat_id": chat_id, "photo": photo_url_or_file_id, "caption": _truncate_tg_text(_strip_tg_emojis(caption), limit=1020), "parse_mode": parse_mode}
+        fb_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=True) if reply_markup else None
+        if fb_rm:
+            fb["reply_markup"] = fb_rm
+        res2 = api_call("sendPhoto", fb)
+        if res2.get("ok"):
+            return res2
+        fb3 = {"chat_id": chat_id, "photo": photo_url_or_file_id, "caption": _truncate_tg_text(re.sub(r'<[^>]+>', '', _strip_tg_emojis(caption)), limit=1020)}
+        if fb_rm:
+            fb3["reply_markup"] = fb_rm
+        return api_call("sendPhoto", fb3)
+    return res
 
 def edit_message(chat_id, message_id, text, reply_markup=None, parse_mode="HTML"):
-    global _tg_strip_custom_emoji, _tg_strip_btn_style
-    safe_text = _truncate_tg_text(_strip_tg_emojis(text) if _tg_strip_custom_emoji else text)
-    init_rm = (
-        _clean_reply_markup_copy(reply_markup, strip_emoji=_tg_strip_custom_emoji, strip_style=_tg_strip_btn_style)
-        if reply_markup and (_tg_strip_custom_emoji or _tg_strip_btn_style)
-        else _clean_reply_markup_copy(reply_markup, strip_emoji=False, strip_style=False) if reply_markup else None
-    )
+    safe_text = _truncate_tg_text(text)
+    init_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=False, strip_style=False) if reply_markup else None
     payload = {"chat_id": chat_id, "message_id": message_id, "text": safe_text, "parse_mode": parse_mode, "disable_web_page_preview": True}
     if init_rm:
         payload["reply_markup"] = init_rm
@@ -3195,8 +3194,17 @@ def edit_message(chat_id, message_id, text, reply_markup=None, parse_mode="HTML"
     ):
         return send_message(chat_id, text, reply_markup=reply_markup, parse_mode=parse_mode)
     if res.get("error_code") == 400:
-        _learn_tg_400_capabilities(desc, stage=0)
         print(f"[editMessageText 400] chat={chat_id} msg={message_id} err={desc} -> retrying fallback", flush=True)
+        # Fallback 1: keep body <tg-emoji> and button style; only strip button icon_custom_emoji_id
+        if reply_markup:
+            fb0_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=False)
+            fb0 = {"chat_id": chat_id, "message_id": message_id, "text": safe_text, "parse_mode": parse_mode, "disable_web_page_preview": True}
+            if fb0_rm:
+                fb0["reply_markup"] = fb0_rm
+            res0 = api_call("editMessageText", fb0)
+            if res0.get("ok") or "message is not modified" in str(res0.get("description", "")).lower():
+                return res0
+        # Fallback 2: strip <tg-emoji> + button icons, keep button style
         fb1_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=False) if reply_markup else None
         fb1 = {
             "chat_id": chat_id,
@@ -3208,14 +3216,10 @@ def edit_message(chat_id, message_id, text, reply_markup=None, parse_mode="HTML"
         if fb1_rm:
             fb1["reply_markup"] = fb1_rm
         res1 = api_call("editMessageText", fb1)
-        if res1.get("ok"):
-            _tg_strip_custom_emoji = True
-            return res1
-        desc1_low = str(res1.get("description", "")).lower()
-        if "message is not modified" in desc1_low:
+        if res1.get("ok") or "message is not modified" in str(res1.get("description", "")).lower():
             return res1
         if res1.get("error_code") == 400:
-            _learn_tg_400_capabilities(str(res1.get("description", "")), stage=1)
+            # Fallback 3: also strip button style
             fb2_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=True) if reply_markup else None
             fb2 = {
                 "chat_id": chat_id,
@@ -3227,11 +3231,7 @@ def edit_message(chat_id, message_id, text, reply_markup=None, parse_mode="HTML"
             if fb2_rm:
                 fb2["reply_markup"] = fb2_rm
             res2 = api_call("editMessageText", fb2)
-            if res2.get("ok"):
-                _tg_strip_custom_emoji = True
-                _tg_strip_btn_style = True
-                return res2
-            if "message is not modified" in str(res2.get("description", "")).lower():
+            if res2.get("ok") or "message is not modified" in str(res2.get("description", "")).lower():
                 return res2
             if res2.get("error_code") == 400:
                 fb3_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=True, strip_copy_text=True) if reply_markup else None
@@ -3252,6 +3252,8 @@ def edit_message(chat_id, message_id, text, reply_markup=None, parse_mode="HTML"
     return res
 
 def delete_message(chat_id, message_id):
+    if not message_id:
+        return {}
     return api_call("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
 
 def answer_callback(callback_id, text="", show_alert=False):
@@ -6614,12 +6616,14 @@ def typed_panels_list_keyboard(p_type):
     kb = []
     for idx, p in enumerate(bot_settings["panels"]):
         if p.get("type", "API Panel") != p_type: continue
-        action_text = f"Turn OFF {p['name']}" if p['status'] == 'ON' else f"Turn ON {p['name']}"
-        action_icon = "5318840353510408444" if p['status'] == 'ON' else "5192812028632274956"
+        _pst = p.get('status', 'OFF')
+        _pname = p.get('name', 'Panel')
+        action_text = f"Turn OFF {_pname}" if _pst == 'ON' else f"Turn ON {_pname}"
+        action_icon = "5318840353510408444" if _pst == 'ON' else "5192812028632274956"
         icon_id = "5420155432272438703" 
         kb.append([
-            {"text": action_text, "icon_custom_emoji_id": action_icon, "callback_data": f"tog_pnl_{idx}", "style": "danger" if p['status'] == 'ON' else "success"},
-            {"text": f"{p['name']}", "icon_custom_emoji_id": icon_id, "callback_data": f"conf_pnl_{idx}", "style": "primary"}
+            {"text": action_text, "icon_custom_emoji_id": action_icon, "callback_data": f"tog_pnl_{idx}", "style": "danger" if _pst == 'ON' else "success"},
+            {"text": f"{_pname}", "icon_custom_emoji_id": icon_id, "callback_data": f"conf_pnl_{idx}", "style": "primary"}
         ])
     add_cb = "add_api_panel" if p_type == "API Panel" else "add_cpt_panel"
     kb.append([{"text": "Add New Provider", "icon_custom_emoji_id": "5420323438508155202", "callback_data": add_cb, "style": "success"}])
@@ -6629,13 +6633,14 @@ def typed_panels_list_keyboard(p_type):
 
 def panel_config_keyboard(idx):
     p = bot_settings["panels"][idx]
+    _pst = p.get('status', 'OFF')
     
     kb = []
-    action_text = "Turn OFF" if p['status'] == 'ON' else "Turn ON"
-    action_icon = "5318840353510408444" if p['status'] == 'ON' else "5192812028632274956"
-    kb.append([{"text": action_text, "icon_custom_emoji_id": action_icon, "callback_data": f"tog_pnl_{idx}", "style": "danger" if p['status'] == 'ON' else "success"}])
+    action_text = "Turn OFF" if _pst == 'ON' else "Turn ON"
+    action_icon = "5318840353510408444" if _pst == 'ON' else "5192812028632274956"
+    kb.append([{"text": action_text, "icon_custom_emoji_id": action_icon, "callback_data": f"tog_pnl_{idx}", "style": "danger" if _pst == 'ON' else "success"}])
     
-    if p["type"] != "Auto Captcha Panel":
+    if p.get("type", "API Panel") != "Auto Captcha Panel":
         rec_count_text = "All (Unlimited)" if p.get('records', 0) == 0 else str(p.get('records'))
         kb.append([{"text": "Set API URL", "icon_custom_emoji_id": "5420517437885943844", "callback_data": f"set_p_api_{idx}", "style": "primary"}])
         kb.append([{"text": "Set Token", "icon_custom_emoji_id": "6068830682359010545", "callback_data": f"set_p_tok_{idx}", "style": "primary"}])
@@ -8812,7 +8817,7 @@ def _handle_message_inner(msg):
                 bot_settings["mknetwork_keys"].append(key_val)
             _mknetwork_backoff_until.pop(key_val, None)
             save_db()
-            delete_message(chat_id, msg["message_id"])
+            delete_message(chat_id, msg.get("message_id"))
             check_note = ""
             try:
                 st_c, who_r = _mknetwork_api_request(key_val, "GET", "whoami", timeout=10)
@@ -8836,7 +8841,7 @@ def _handle_message_inner(msg):
             if srv and srv not in bot_settings["mknetwork_services"]:
                 bot_settings["mknetwork_services"][srv] = {}
             save_db()
-            delete_message(chat_id, msg["message_id"])
+            delete_message(chat_id, msg.get("message_id"))
             handle_callback({"message": {"chat": {"id": chat_id}, "message_id": temp_data[chat_id]["msg_id"]}, "data": "manage_mk_srv", "id": "internal"})
             del user_states[chat_id]
             return
@@ -12428,13 +12433,14 @@ def _handle_callback_inner(call):
         
         text = f"{icon} <b>{p_type}s Management</b>\n\n👀 <b>Active Monitors:</b> {len(p_list)}\n\n🟢 <b>Available Providers:</b>\n"
         for p in p_list:
-            status = "Monitoring" if p['status'] == 'ON' else "Stopped"
+            _pst = p.get('status', 'OFF')
+            status = "Monitoring" if _pst == 'ON' else "Stopped"
             login_state = p.get('login_status', '')
-            if p['type'] == 'Auto Captcha Panel':
+            if p.get('type') == 'Auto Captcha Panel':
                 conf = f" {login_state}" if login_state else f"{PEM['ok']} Configured"
             else:
                 conf = f"{PEM['ok']} Configured" if p.get('api_url') else f"{PEM['no']} Not Configured"
-            text += f"• {p['name']}: {PEM['ok'] if p['status']=='ON' else PEM['no']} {status} | {conf}\n"
+            text += f"• {p.get('name', 'Panel')}: {PEM['ok'] if _pst == 'ON' else PEM['no']} {status} | {conf}\n"
         edit_message(chat_id, msg_id, render_body_text(text), reply_markup=typed_panels_list_keyboard(p_type))
 
     elif data in ["add_api_panel", "add_cpt_panel"]:
@@ -13737,6 +13743,25 @@ def voltx_sms_listener():
                                         owner_id = n_owner
                                         break
 
+                            try:
+                                _now_b = time.time()
+                                _upd_b = []
+                                with bulk_sessions_lock:
+                                    for _bs in bulk_sessions.values():
+                                        if _bs.get("expires_at", 0) >= _now_b and any(_numbers_match(_clean_num_str(bn), clean_api_num) for bn in _bs.get("numbers", [])):
+                                            if not owner_id:
+                                                owner_id = _bs["user_id"]
+                                                owner_service = _bs.get("service")
+                                                owner_country = _bs.get("country")
+                                            _be = {"number": display_num, "otp": str(otp), "message": str(msg_text or ""), "ts": _now_b}
+                                            if not any(o.get("number") == _be["number"] and o.get("otp") == _be["otp"] and abs(_now_b - o.get("ts", 0)) < 5 for o in _bs.get("otps", [])):
+                                                _bs.setdefault("otps", []).append(_be)
+                                                _upd_b.append(dict(_bs))
+                                for _ubs in _upd_b:
+                                    _bulk_save_session(_ubs)
+                            except Exception:
+                                pass
+
                             if owner_id:
                                 if owner_service:
                                     o_app_full, o_prem_html = get_service_info_html(owner_service)
@@ -13883,6 +13908,25 @@ def stex_sms_listener():
                                     if _numbers_match(clean_stx, clean_api_num):
                                         owner_id = n_owner
                                         break
+
+                            try:
+                                _now_b = time.time()
+                                _upd_b = []
+                                with bulk_sessions_lock:
+                                    for _bs in bulk_sessions.values():
+                                        if _bs.get("expires_at", 0) >= _now_b and any(_numbers_match(_clean_num_str(bn), clean_api_num) for bn in _bs.get("numbers", [])):
+                                            if not owner_id:
+                                                owner_id = _bs["user_id"]
+                                                owner_service = _bs.get("service")
+                                                owner_country = _bs.get("country")
+                                            _be = {"number": display_num, "otp": str(otp), "message": str(msg_text or ""), "ts": _now_b}
+                                            if not any(o.get("number") == _be["number"] and o.get("otp") == _be["otp"] and abs(_now_b - o.get("ts", 0)) < 5 for o in _bs.get("otps", [])):
+                                                _bs.setdefault("otps", []).append(_be)
+                                                _upd_b.append(dict(_bs))
+                                for _ubs in _upd_b:
+                                    _bulk_save_session(_ubs)
+                            except Exception:
+                                pass
 
                             if owner_id:
                                 if owner_service:
@@ -14057,6 +14101,25 @@ def ivasms_sms_listener():
                                     if _numbers_match(clean_ivs, clean_api_num):
                                         owner_id = n_owner
                                         break
+
+                            try:
+                                _now_b = time.time()
+                                _upd_b = []
+                                with bulk_sessions_lock:
+                                    for _bs in bulk_sessions.values():
+                                        if _bs.get("expires_at", 0) >= _now_b and any(_numbers_match(_clean_num_str(bn), clean_api_num) for bn in _bs.get("numbers", [])):
+                                            if not owner_id:
+                                                owner_id = _bs["user_id"]
+                                                owner_service = _bs.get("service")
+                                                owner_country = _bs.get("country")
+                                            _be = {"number": display_num, "otp": str(otp), "message": str(msg_text or ""), "ts": _now_b}
+                                            if not any(o.get("number") == _be["number"] and o.get("otp") == _be["otp"] and abs(_now_b - o.get("ts", 0)) < 5 for o in _bs.get("otps", [])):
+                                                _bs.setdefault("otps", []).append(_be)
+                                                _upd_b.append(dict(_bs))
+                                for _ubs in _upd_b:
+                                    _bulk_save_session(_ubs)
+                            except Exception:
+                                pass
 
                             reward = 0.0
                             if owner_id:
