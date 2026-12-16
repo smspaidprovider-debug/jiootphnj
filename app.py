@@ -393,6 +393,9 @@ bot_settings = {
     "ivasms_keys": [],
     "ivasms_services": {},
     "ivasms_search_countries": [],
+    "mknetwork_keys": [],
+    "mknetwork_services": {},
+    "mknetwork_search_countries": [],
     "locked_countries": {},
     "bulk_enabled": True,
     "bulk_min": 10,
@@ -767,6 +770,87 @@ def _ivasms_api_get(api_key, endpoint, params=None, timeout=15):
             retry_after = 10
         _ivasms_backoff_until[api_key] = time.time() + max(1, retry_after)
     return res.status_code, resp_data
+
+mknetwork_assigned_numbers = {}
+MKNETWORK_BASE_URL = "https://v1mknetwork.com/api/v3/public"
+_mknetwork_backoff_until = {}      # {api_key: unix_ts} — respects 429 rate limit
+_mknetwork_pending_requests = {}   # {request_id: {"api_key", "number", "user_id", "service", "country", "created_at", "expires_at"}}
+_mknetwork_lock = threading.Lock()
+
+
+def _mknetwork_api_request(api_key, method, endpoint, payload=None, params=None, timeout=15):
+    """HTTP helper for MK NETWORK API v3 (mknetwork-key header + JSON envelope + 429 backoff)."""
+    now = time.time()
+    wait_until = _mknetwork_backoff_until.get(api_key, 0)
+    if wait_until > now:
+        return 429, {"meta": {"code": 429, "status": "error"}, "message": f"Rate limited ({int(wait_until - now) + 1}s)"}
+    headers = {
+        "mknetwork-key": str(api_key).strip(),
+        "Accept": "application/json",
+    }
+    url = f"{MKNETWORK_BASE_URL}/{endpoint.lstrip('/')}"
+    sess = _get_session()
+    if method.upper() == "POST":
+        headers["Content-Type"] = "application/json"
+        res = sess.post(url, headers=headers, json=payload or {}, params=params or {}, timeout=timeout)
+    else:
+        res = sess.get(url, headers=headers, params=params or {}, timeout=timeout)
+    try:
+        resp_data = res.json()
+    except Exception:
+        resp_data = {}
+    if res.status_code == 429:
+        retry_after = 10
+        try:
+            retry_after = int(
+                res.headers.get("Retry-After")
+                or (resp_data.get("data") or {}).get("retry_after")
+                or resp_data.get("retry_after")
+                or 10
+            )
+        except Exception:
+            retry_after = 10
+        _mknetwork_backoff_until[api_key] = time.time() + max(1, retry_after)
+    return res.status_code, resp_data
+
+
+def _mknetwork_reserve_number(api_key, range_str, chat_id, service="", country="", timeout=12):
+    """Reserve a number for 15 minutes via POST /getnum/number and register its request_id for polling."""
+    rng_clean = str(range_str or "").strip()
+    if not rng_clean:
+        return None
+    st_code, resp_data = _mknetwork_api_request(
+        api_key, "POST", "getnum/number", payload={"range": rng_clean}, timeout=timeout
+    )
+    if st_code != 200:
+        return None
+    meta = resp_data.get("meta") or {}
+    if meta and meta.get("code") not in (200, "200", None) and meta.get("status") != "success":
+        return None
+    data = resp_data.get("data") or {}
+    req_id = data.get("request_id")
+    raw_num = str(data.get("full_number") or data.get("number") or "").replace("+", "").replace(" ", "").replace("-", "").strip()
+    if not raw_num:
+        return None
+    now = time.time()
+    sec_rem = 900
+    try:
+        sec_rem = max(60, int(data.get("seconds_remaining") or 900))
+    except Exception:
+        sec_rem = 900
+    mknetwork_assigned_numbers[raw_num] = chat_id
+    if req_id is not None:
+        with _mknetwork_lock:
+            _mknetwork_pending_requests[req_id] = {
+                "api_key": api_key,
+                "number": raw_num,
+                "user_id": chat_id,
+                "service": service,
+                "country": country or str(data.get("country") or ""),
+                "created_at": now,
+                "expires_at": now + sec_rem + 60,
+            }
+    return raw_num
 
 total_uploaded_stats = 0
 total_assigned_stats = 0
@@ -1508,6 +1592,7 @@ def _resolve_bulk_service(svc_h: str):
         | set(bot_settings.get("voltx_services", {}).keys())
         | set(bot_settings.get("stex_services", {}).keys())
         | set(bot_settings.get("ivasms_services", {}).keys())
+        | set(bot_settings.get("mknetwork_services", {}).keys())
     )
     for s in all_s:
         if _bulk_svc_hash(s) == svc_h:
@@ -1522,7 +1607,7 @@ def _resolve_bulk_country(cnt_h: str):
         s, c = b.get("service", ""), b.get("country", "")
         if s and c and _bulk_cnt_hash(s, c) == cnt_h:
             return (s, c)
-    for src_key in ("voltx_services", "stex_services", "ivasms_services"):
+    for src_key in ("voltx_services", "stex_services", "ivasms_services", "mknetwork_services"):
         for s, cmap in bot_settings.get(src_key, {}).items():
             for c in cmap.keys():
                 if _bulk_cnt_hash(s, c) == cnt_h:
@@ -1689,7 +1774,8 @@ def _build_bulk_service_ui():
     voltx_srvs = set(bot_settings.get("voltx_services", {}).keys())
     stex_srvs = set(bot_settings.get("stex_services", {}).keys())
     ivasms_srvs = set(bot_settings.get("ivasms_services", {}).keys())
-    all_services = local_srvs | voltx_srvs | stex_srvs | ivasms_srvs
+    mk_srvs = set(bot_settings.get("mknetwork_services", {}).keys())
+    all_services = local_srvs | voltx_srvs | stex_srvs | ivasms_srvs | mk_srvs
     all_services = {s for s in all_services if _service_visible_to_users(s)}
 
     if not all_services:
@@ -1712,8 +1798,9 @@ def _build_bulk_country_ui(service: str):
     voltx_cnts = set(bot_settings.get("voltx_services", {}).get(service, {}).keys())
     stex_cnts = set(bot_settings.get("stex_services", {}).get(service, {}).keys())
     ivasms_cnts = set(bot_settings.get("ivasms_services", {}).get(service, {}).keys())
+    mk_cnts = set(bot_settings.get("mknetwork_services", {}).get(service, {}).keys())
     all_countries = {
-        c for c in (local_cnts | voltx_cnts | stex_cnts | ivasms_cnts)
+        c for c in (local_cnts | voltx_cnts | stex_cnts | ivasms_cnts | mk_cnts)
         if not is_country_locked(service, c)
     }
     svc_upper = _svc_display_name(service).upper()
@@ -1910,6 +1997,32 @@ def _pull_bulk_numbers(chat_id: int, service: str, country: str, qty: int):
                                 ivasms_assigned_numbers[fn] = chat_id
                     except Exception:
                         continue
+
+    if not fetched:
+        mk_srv = bot_settings.get("mknetwork_services", {}).get(service, {}).get(country)
+        mk_keys = bot_settings.get("mknetwork_keys", [])
+        if mk_srv and mk_keys:
+            ranges = list(mk_srv)
+            random.shuffle(ranges)
+            max_att = max(qty * 3, len(ranges) * len(mk_keys))
+            attempts = 0
+            r_idx = 0
+            while len(fetched) < qty and attempts < max_att and ranges:
+                t_range = ranges[r_idx % len(ranges)]
+                r_idx += 1
+                got_one = False
+                for api_key in mk_keys:
+                    attempts += 1
+                    try:
+                        fn = _mknetwork_reserve_number(api_key, t_range, chat_id, service=service, country=country, timeout=12)
+                        if fn and fn not in fetched:
+                            fetched.append(fn)
+                            got_one = True
+                            break
+                    except Exception:
+                        continue
+                if not got_one and attempts >= len(ranges) * len(mk_keys) and not fetched:
+                    break
     return fetched
 
 
@@ -3960,7 +4073,8 @@ def _service_visible_to_users(service: str) -> bool:
     voltx_cnts  = set(bot_settings.get("voltx_services", {}).get(service, {}).keys())
     stex_cnts   = set(bot_settings.get("stex_services",  {}).get(service, {}).keys())
     ivasms_cnts = set(bot_settings.get("ivasms_services", {}).get(service, {}).keys())
-    all_cnts = local_cnts.union(voltx_cnts).union(stex_cnts).union(ivasms_cnts)
+    mk_cnts     = set(bot_settings.get("mknetwork_services", {}).get(service, {}).keys())
+    all_cnts = local_cnts.union(voltx_cnts).union(stex_cnts).union(ivasms_cnts).union(mk_cnts)
     # Service is visible only if at least one country is NOT locked
     return any(not is_country_locked(service, c) for c in all_cnts)
 
@@ -5890,11 +6004,12 @@ def system_settings_keyboard():
         [{"text": "Voltx Control", "icon_custom_emoji_id": "5336972142066047577", "callback_data": "voltx_control", "style": "primary"},
          {"text": "STEX SMS Control", "icon_custom_emoji_id": "5336972142066047577", "callback_data": "stex_control", "style": "success"}],
         [{"text": "iVASMS Control", "icon_custom_emoji_id": "5336972142066047577", "callback_data": "ivasms_control", "style": "primary"},
-         {"text": "Bulk Control", "callback_data": "bulk_admin_ctrl", "style": "success"}],
-        [{"text": "Panel MANAGEMENT", "icon_custom_emoji_id": "5336879280578138635", "callback_data": "manage_panels", "style": "danger"},
-         {"text": "DEV Control", "icon_custom_emoji_id": "5193100774988617665", "callback_data": "dxa_control", "style": "primary"}],
-        [{"text": "Force Join System", "icon_custom_emoji_id": "5420517437885943844", "callback_data": "manage_fj", "style": "primary"},
-         {"text": "Admin Management", "icon_custom_emoji_id": "5420145051336485498", "callback_data": "manage_admins", "style": "danger"}],
+         {"text": "MK Network Control", "icon_custom_emoji_id": "5336972142066047577", "callback_data": "mknetwork_control", "style": "success"}],
+        [{"text": "Bulk Control", "callback_data": "bulk_admin_ctrl", "style": "success"},
+         {"text": "Panel MANAGEMENT", "icon_custom_emoji_id": "5336879280578138635", "callback_data": "manage_panels", "style": "danger"}],
+        [{"text": "DEV Control", "icon_custom_emoji_id": "5193100774988617665", "callback_data": "dxa_control", "style": "primary"},
+         {"text": "Force Join System", "icon_custom_emoji_id": "5420517437885943844", "callback_data": "manage_fj", "style": "primary"}],
+        [{"text": "Admin Management", "icon_custom_emoji_id": "5420145051336485498", "callback_data": "manage_admins", "style": "danger"}],
         [{"text": "OTP Group", "icon_custom_emoji_id": "5190447043545438788", "callback_data": "manage_otp_groups", "style": "danger"},
          {"text": "User Management", "icon_custom_emoji_id": "5193063022226086560", "callback_data": "user_management", "style": "primary"}],
         [{"text": "Premium Emoji", "icon_custom_emoji_id": "5352552689983067014", "callback_data": "manage_emojis", "style": "success"},
@@ -6025,6 +6140,19 @@ def build_otp_status_text():
         for srv, srv_data in ivasms_srvs.items():
             _ifn, _ihtml = get_service_info_html(srv)
             svc_disp = _format_svc(_ifn, _ihtml)
+            for ckey in sorted(srv_data or {}):
+                cname, fhtml = _flag_display(ckey)
+                rng_cnt = len(srv_data.get(ckey, []) or [])
+                lines.append(f"  {svc_disp} · {fhtml}{cname} ({rng_cnt} range)")
+        lines.append("━━━━━━━━━━━━━━━━━━")
+
+    # ── MK Network services ──────────────────────────────────────────────
+    mk_srvs = bot_settings.get("mknetwork_services", {})
+    if mk_srvs:
+        lines.append("📡 <b>MK NETWORK SERVICES:</b>")
+        for srv, srv_data in mk_srvs.items():
+            _mfn, _mhtml = get_service_info_html(srv)
+            svc_disp = _format_svc(_mfn, _mhtml)
             for ckey in sorted(srv_data or {}):
                 cname, fhtml = _flag_display(ckey)
                 rng_cnt = len(srv_data.get(ckey, []) or [])
@@ -6257,6 +6385,16 @@ def ivasms_control_keyboard():
         [{"text": "Manage Services", "icon_custom_emoji_id": "5192739271886282680", "callback_data": "manage_ivasms_srv", "style": "success"},
          {"text": "Allowed Ranges", "icon_custom_emoji_id": "5336972142066047577", "callback_data": "ivasms_search_country", "style": "primary"}],
         [{"text": "Account Stats & Ranges", "icon_custom_emoji_id": "5190447043545438788", "callback_data": "ivasms_stats", "style": "primary"}],
+        [{"text": "Back", "icon_custom_emoji_id": "5267490665117275176", "callback_data": "system_settings", "style": "primary"}]
+    ]}
+
+def mknetwork_control_keyboard():
+    return {"inline_keyboard": [
+        [{"text": "Add MK Key", "icon_custom_emoji_id": "5420323438508155202", "callback_data": "add_mk_key", "style": "success"},
+         {"text": "View/Del Keys", "icon_custom_emoji_id": "5422557736330106570", "callback_data": "view_mk_keys", "style": "danger"}],
+        [{"text": "Manage Services", "icon_custom_emoji_id": "5192739271886282680", "callback_data": "manage_mk_srv", "style": "success"},
+         {"text": "Access List", "icon_custom_emoji_id": "5336972142066047577", "callback_data": "mk_access_list", "style": "primary"}],
+        [{"text": "Account & Radar", "icon_custom_emoji_id": "5190447043545438788", "callback_data": "mk_stats", "style": "primary"}],
         [{"text": "Back", "icon_custom_emoji_id": "5267490665117275176", "callback_data": "system_settings", "style": "primary"}]
     ]}
 
@@ -7377,7 +7515,7 @@ def _num_display(num, country, cc_on):
     # ── S3: range-ID fallback ─────────────────────────────────────────────────
     # Ranges may be longer than the CC (e.g. "96601").  Cap at 3 digits so we
     # never strip area-code digits; if the range itself is ≤3 digits use it whole.
-    for cfg_key in ("voltx_services", "stex_services", "ivasms_services"):
+    for cfg_key in ("voltx_services", "stex_services", "ivasms_services", "mknetwork_services"):
         for srv_countries in bot_settings.get(cfg_key, {}).values():
             for rng in srv_countries.get(country, []):
                 trial = re.sub(r'[^\d]', '', str(rng))[:3]
@@ -8528,6 +8666,116 @@ def _handle_message_inner(msg):
             del user_states[chat_id]
             return
 
+        elif state == "wait_for_add_mk_key" and text:
+            key_val = text.strip()
+            bot_settings.setdefault("mknetwork_keys", [])
+            if key_val and key_val not in bot_settings["mknetwork_keys"]:
+                bot_settings["mknetwork_keys"].append(key_val)
+            _mknetwork_backoff_until.pop(key_val, None)
+            save_db()
+            delete_message(chat_id, msg["message_id"])
+            check_note = ""
+            try:
+                st_c, who_r = _mknetwork_api_request(key_val, "GET", "whoami", timeout=10)
+                if st_c == 200 and (who_r.get("meta") or {}).get("status") == "success":
+                    d_who = who_r.get("data") or {}
+                    acc_name = d_who.get("username") or d_who.get("name") or d_who.get("email") or "Verified"
+                    rl = d_who.get("rate_limit") or ""
+                    check_note = f"\n🟢 Verified: <b>{html.escape(str(acc_name))}</b>" + (f" | Rate Limit: <code>{html.escape(str(rl))}</code>" if rl else "")
+                else:
+                    check_note = f"\n⚠️ Whoami check returned HTTP {st_c}: {html.escape(str(who_r.get('message') or 'check key'))}"
+            except Exception as _mk_e:
+                check_note = f"\n⚠️ Key saved (live check skipped: {html.escape(str(_mk_e)[:60])})"
+            edit_message(chat_id, temp_data[chat_id]["msg_id"], render_body_text(f"✅ <b>MK Network API Key Added!</b>\nTotal Keys: <b>{len(bot_settings.get('mknetwork_keys', []))}</b>{check_note}"), reply_markup=mknetwork_control_keyboard())
+            del user_states[chat_id]
+            del temp_data[chat_id]
+            return
+
+        elif state == "wait_mk_srv_name" and text:
+            srv = text.strip().upper()
+            bot_settings.setdefault("mknetwork_services", {})
+            if srv and srv not in bot_settings["mknetwork_services"]:
+                bot_settings["mknetwork_services"][srv] = {}
+            save_db()
+            delete_message(chat_id, msg["message_id"])
+            handle_callback({"message": {"chat": {"id": chat_id}, "message_id": temp_data[chat_id]["msg_id"]}, "data": "manage_mk_srv", "id": "internal"})
+            del user_states[chat_id]
+            return
+
+        elif state == "wait_mk_cnt_name" and text:
+            cnt = text.strip()
+            srv = temp_data[chat_id]["srv"]
+            bot_settings.setdefault("mknetwork_services", {}).setdefault(srv, {})
+            if cnt and cnt not in bot_settings["mknetwork_services"][srv]:
+                bot_settings["mknetwork_services"][srv][cnt] = []
+            save_db()
+            delete_message(chat_id, msg["message_id"])
+            handle_callback({"message": {"chat": {"id": chat_id}, "message_id": temp_data[chat_id]["msg_id"]}, "data": f"mk_srv_{srv}", "id": "internal"})
+            del user_states[chat_id]
+            return
+
+        elif state == "wait_mk_addr" and text:
+            srv, cnt = temp_data[chat_id]["srv"], temp_data[chat_id]["cnt"]
+            raw_ranges = [r.strip() for r in re.split(r"[\n,]+", text) if r.strip()]
+            bot_settings.setdefault("mknetwork_services", {}).setdefault(srv, {}).setdefault(cnt, [])
+            bot_settings.setdefault("mknetwork_search_countries", [])
+            for new_range in raw_ranges:
+                if new_range not in bot_settings["mknetwork_services"][srv][cnt]:
+                    bot_settings["mknetwork_services"][srv][cnt].append(new_range)
+                if new_range not in bot_settings["mknetwork_search_countries"]:
+                    bot_settings["mknetwork_search_countries"].append(new_range)
+            save_db()
+            delete_message(chat_id, msg["message_id"])
+            handle_callback({"message": {"chat": {"id": chat_id}, "message_id": temp_data[chat_id]["msg_id"]}, "data": f"mk_cnt_||{srv}||{cnt}", "id": "internal"})
+            del user_states[chat_id]
+            return
+
+        elif state == "wait_mk_access_query" and text:
+            q_str = text.strip()
+            m_id_edit = temp_data[chat_id]["msg_id"]
+            delete_message(chat_id, msg["message_id"])
+            del user_states[chat_id]
+            del temp_data[chat_id]
+            keys = bot_settings.get("mknetwork_keys", [])
+            if not keys:
+                edit_message(chat_id, m_id_edit, render_body_text("❌ No MK Network API Keys configured!"), reply_markup=mknetwork_control_keyboard())
+                return
+            lines = [f"🌍 <b>MK NETWORK ACCESS LIST</b> (Query: <code>{html.escape(q_str)}</code>)", "━━━━━━━━━━━━━━━━━━"]
+            try:
+                st_c, al_res = _mknetwork_api_request(keys[0], "GET", "access_list", params={"q": q_str, "limit": 25}, timeout=15)
+                if st_c == 200:
+                    al_data = al_res.get("data")
+                    items = al_data if isinstance(al_data, list) else (
+                        (al_data or {}).get("ranges")
+                        or (al_data or {}).get("items")
+                        or (al_data or {}).get("access_list")
+                        or (al_data or {}).get("results")
+                        or []
+                    )
+                    if items:
+                        for it in items[:25]:
+                            if isinstance(it, dict):
+                                c_nm = it.get("country") or it.get("country_name") or "?"
+                                op_nm = it.get("operator") or ""
+                                rng = it.get("range") or it.get("prefix") or it.get("rid") or "?"
+                                hlth = it.get("health")
+                                extra = f" | {op_nm}" if op_nm else ""
+                                extra += f" | {hlth}" if hlth is not None else ""
+                                lines.append(f"• <b>{html.escape(str(c_nm))}</b>{html.escape(extra)}: <code>{html.escape(str(rng))}</code>")
+                            else:
+                                lines.append(f"• <code>{html.escape(str(it))}</code>")
+                    else:
+                        lines.append("<i>No matching ranges found.</i>")
+                else:
+                    lines.append(f"⚠️ HTTP {st_c}: <code>{html.escape(str(al_res.get('message') or 'error'))}</code>")
+            except Exception as _ex:
+                lines.append(f"❌ Error: <code>{html.escape(str(_ex))}</code>")
+            edit_message(chat_id, m_id_edit, render_body_text("\n".join(lines)), reply_markup={"inline_keyboard": [
+                [{"text": "🔍 Search Again", "callback_data": "mk_search_access", "style": "primary"},
+                 {"text": "Back", "icon_custom_emoji_id": "5267490665117275176", "callback_data": "mknetwork_control", "style": "danger"}]
+            ]})
+            return
+
         elif state == "wait_for_add_wm" and text:
             bot_settings["w_methods"].append(text.strip())
             save_db()
@@ -9231,7 +9479,8 @@ def _handle_message_inner(msg):
         voltx_srvs  = set(bot_settings.get("voltx_services", {}).keys())
         stex_srvs   = set(bot_settings.get("stex_services",  {}).keys())
         ivasms_srvs = set(bot_settings.get("ivasms_services", {}).keys())
-        all_services = local_srvs.union(voltx_srvs).union(stex_srvs).union(ivasms_srvs)
+        mk_srvs     = set(bot_settings.get("mknetwork_services", {}).keys())
+        all_services = local_srvs.union(voltx_srvs).union(stex_srvs).union(ivasms_srvs).union(mk_srvs)
         # Hide services where every country is locked
         all_services = {s for s in all_services if _service_visible_to_users(s)}
 
@@ -9602,7 +9851,7 @@ def handle_callback(call):
                     pass
 
 def _handle_callback_inner(call):
-    global total_assigned_stats, voltx_assigned_numbers, stex_assigned_numbers, ivasms_assigned_numbers
+    global total_assigned_stats, voltx_assigned_numbers, stex_assigned_numbers, ivasms_assigned_numbers, mknetwork_assigned_numbers
 
     chat_id = call["message"]["chat"]["id"]
     chat_type = call["message"]["chat"].get("type", "private")
@@ -10068,7 +10317,7 @@ def _handle_callback_inner(call):
             
 
         known_ranges = set()
-        for _api_cfg in ("voltx_services", "stex_services", "ivasms_services"):
+        for _api_cfg in ("voltx_services", "stex_services", "ivasms_services", "mknetwork_services"):
             for s_name, c_dict in bot_settings.get(_api_cfg, {}).items():
                 for c_name, r_list in c_dict.items():
                     for r in r_list:
@@ -10742,7 +10991,8 @@ def _handle_callback_inner(call):
         voltx_srvs  = sorted(bot_settings.get("voltx_services", {}).keys())
         stex_srvs   = sorted(bot_settings.get("stex_services",  {}).keys())
         ivasms_srvs = sorted(bot_settings.get("ivasms_services", {}).keys())
-        all_srvs = sorted(set(local_srvs + voltx_srvs + stex_srvs + ivasms_srvs))
+        mk_srvs     = sorted(bot_settings.get("mknetwork_services", {}).keys())
+        all_srvs = sorted(set(local_srvs + voltx_srvs + stex_srvs + ivasms_srvs + mk_srvs))
         if not all_srvs:
             answer_callback(call["id"], "❌ No services found. Upload numbers first.", show_alert=True)
             return
@@ -10766,7 +11016,8 @@ def _handle_callback_inner(call):
         voltx_cnts  = set(bot_settings.get("voltx_services", {}).get(service, {}).keys())
         stex_cnts   = set(bot_settings.get("stex_services",  {}).get(service, {}).keys())
         ivasms_cnts = set(bot_settings.get("ivasms_services", {}).get(service, {}).keys())
-        all_countries = sorted(local_cnts.union(voltx_cnts).union(stex_cnts).union(ivasms_cnts))
+        mk_cnts     = set(bot_settings.get("mknetwork_services", {}).get(service, {}).keys())
+        all_countries = sorted(local_cnts.union(voltx_cnts).union(stex_cnts).union(ivasms_cnts).union(mk_cnts))
         if not all_countries:
             answer_callback(call["id"], "❌ No countries found for this service.", show_alert=True)
             return
@@ -10870,7 +11121,8 @@ def _handle_callback_inner(call):
         voltx_srvs  = sorted(bot_settings.get("voltx_services", {}).keys())
         stex_srvs   = sorted(bot_settings.get("stex_services",  {}).keys())
         ivasms_srvs = sorted(bot_settings.get("ivasms_services", {}).keys())
-        all_srvs   = sorted(set(local_srvs + voltx_srvs + stex_srvs + ivasms_srvs))
+        mk_srvs     = sorted(bot_settings.get("mknetwork_services", {}).keys())
+        all_srvs   = sorted(set(local_srvs + voltx_srvs + stex_srvs + ivasms_srvs + mk_srvs))
         if not all_srvs:
             answer_callback(call["id"], "❌ No services found. Upload numbers first.", show_alert=True)
             return
@@ -10894,7 +11146,8 @@ def _handle_callback_inner(call):
         voltx_cnts  = set(bot_settings.get("voltx_services", {}).get(service, {}).keys())
         stex_cnts   = set(bot_settings.get("stex_services",  {}).get(service, {}).keys())
         ivasms_cnts = set(bot_settings.get("ivasms_services", {}).get(service, {}).keys())
-        all_countries = sorted(local_cnts.union(voltx_cnts).union(stex_cnts).union(ivasms_cnts))
+        mk_cnts     = set(bot_settings.get("mknetwork_services", {}).get(service, {}).keys())
+        all_countries = sorted(local_cnts.union(voltx_cnts).union(stex_cnts).union(ivasms_cnts).union(mk_cnts))
         if not all_countries:
             answer_callback(call["id"], "❌ No countries found for this service.", show_alert=True)
             return
@@ -11598,6 +11851,257 @@ def _handle_callback_inner(call):
         if cnt in bot_settings.get("ivasms_services", {}).get(srv, {}): del bot_settings["ivasms_services"][srv][cnt]
         save_db()
         handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": f"ivs_srv_{srv}", "id": call["id"]})
+
+    # ═══════════════════════════════════════════════════
+    # MK NETWORK API v3 — (mknetwork-key header, /whoami, /getnum/number, /check/status, /access_list, /radar)
+    # ═══════════════════════════════════════════════════
+    elif data == "mknetwork_control":
+        with _mknetwork_lock:
+            pending_cnt = len(_mknetwork_pending_requests)
+        edit_message(
+            chat_id,
+            msg_id,
+            render_body_text(
+                f"📡 <b>MK NETWORK API v3 Control Panel</b>\n\n"
+                f"🔑 Total API Keys: <b>{len(bot_settings.get('mknetwork_keys', []))}</b>\n"
+                f"⏳ Active Polled Numbers: <b>{pending_cnt}</b>\n"
+                f"🌐 Base URL: <code>{MKNETWORK_BASE_URL}</code>\n"
+                f"Manage your MK Network keys, services, and ranges below:"
+            ),
+            reply_markup=mknetwork_control_keyboard(),
+        )
+
+    elif data == "add_mk_key":
+        user_states[chat_id] = "wait_for_add_mk_key"
+        temp_data[chat_id] = {"msg_id": msg_id}
+        edit_message(
+            chat_id,
+            msg_id,
+            render_body_text("📝 Send your <b>MK Network API Key</b> (<code>mknetwork-key</code> header value):"),
+            reply_markup={"inline_keyboard": [[{"text": "Cancel", "icon_custom_emoji_id": "5267490665117275176", "callback_data": "mknetwork_control", "style": "danger"}]]},
+        )
+
+    elif data == "view_mk_keys":
+        kb = []
+        for idx, key in enumerate(bot_settings.get("mknetwork_keys", [])):
+            safe_name = (key[:10] + "..." + key[-4:]) if len(key) > 14 else key
+            kb.append([{"text": f"Delete {safe_name}", "icon_custom_emoji_id": "5420130255174145507", "callback_data": f"del_mk_{idx}", "style": "danger"}])
+        kb.append([{"text": "Back", "icon_custom_emoji_id": "5267490665117275176", "callback_data": "mknetwork_control", "style": "primary"}])
+        edit_message(chat_id, msg_id, render_body_text("🗑 <b>Select MK Network Key to Delete:</b>"), reply_markup={"inline_keyboard": kb})
+
+    elif data.startswith("del_mk_"):
+        idx = int(data.split("_")[2])
+        if 0 <= idx < len(bot_settings.get("mknetwork_keys", [])):
+            del bot_settings["mknetwork_keys"][idx]
+            save_db()
+            answer_callback(call["id"], "✅ MK Network Key Deleted!", show_alert=True)
+            handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": "view_mk_keys", "id": "internal"})
+
+    elif data == "mk_access_list":
+        keys = bot_settings.get("mknetwork_keys", [])
+        if not keys:
+            answer_callback(call["id"], "❌ No MK Network API Keys configured!", show_alert=True)
+            return
+        answer_callback(call["id"], "⏳ Loading MK Network access list...")
+        lines = ["🌍 <b>MK NETWORK ACCESS LIST (Top 25)</b>", "━━━━━━━━━━━━━━━━━━"]
+        try:
+            st_c, al_res = _mknetwork_api_request(keys[0], "GET", "access_list", params={"limit": 25}, timeout=15)
+            if st_c == 200:
+                al_data = al_res.get("data")
+                items = al_data if isinstance(al_data, list) else (
+                    (al_data or {}).get("ranges")
+                    or (al_data or {}).get("items")
+                    or (al_data or {}).get("access_list")
+                    or (al_data or {}).get("results")
+                    or []
+                )
+                if items:
+                    for it in items[:25]:
+                        if isinstance(it, dict):
+                            c_nm = it.get("country") or it.get("country_name") or "?"
+                            op_nm = it.get("operator") or ""
+                            rng = it.get("range") or it.get("prefix") or it.get("rid") or "?"
+                            hlth = it.get("health")
+                            extra = f" | {op_nm}" if op_nm else ""
+                            extra += f" | {hlth}" if hlth is not None else ""
+                            lines.append(f"• <b>{html.escape(str(c_nm))}</b>{html.escape(extra)}: <code>{html.escape(str(rng))}</code>")
+                        else:
+                            lines.append(f"• <code>{html.escape(str(it))}</code>")
+                else:
+                    lines.append("<i>No ranges returned by /access_list.</i>")
+            else:
+                lines.append(f"⚠️ HTTP {st_c}: <code>{html.escape(str(al_res.get('message') or 'error'))}</code>")
+        except Exception as _ex:
+            lines.append(f"❌ Error: <code>{html.escape(str(_ex))}</code>")
+        edit_message(
+            chat_id,
+            msg_id,
+            render_body_text("\n".join(lines)),
+            reply_markup={"inline_keyboard": [
+                [{"text": "🔍 Search Country / Range", "callback_data": "mk_search_access", "style": "primary"}],
+                [{"text": "🔄 Refresh", "callback_data": "mk_access_list", "style": "success"},
+                 {"text": "Back", "icon_custom_emoji_id": "5267490665117275176", "callback_data": "mknetwork_control", "style": "danger"}]
+            ]},
+        )
+
+    elif data == "mk_search_access":
+        user_states[chat_id] = "wait_mk_access_query"
+        temp_data[chat_id] = {"msg_id": msg_id}
+        edit_message(
+            chat_id,
+            msg_id,
+            render_body_text("🔍 Send a country name, operator, or range prefix to search MK Network <code>/access_list</code> (e.g. <code>Sierra Leone</code> or <code>232</code>):"),
+            reply_markup={"inline_keyboard": [[{"text": "Cancel", "icon_custom_emoji_id": "5267490665117275176", "callback_data": "mk_access_list", "style": "danger"}]]},
+        )
+
+    elif data == "mk_stats":
+        keys = bot_settings.get("mknetwork_keys", [])
+        if not keys:
+            answer_callback(call["id"], "❌ No MK Network API Keys configured!", show_alert=True)
+            return
+        answer_callback(call["id"], "⏳ Fetching MK Network account & radar...")
+        lines = ["📡 <b>MK NETWORK ACCOUNT & RADAR</b>", "━━━━━━━━━━━━━━━━━━"]
+        for k_idx, api_key in enumerate(keys, 1):
+            masked_k = (api_key[:10] + "…" + api_key[-4:]) if len(api_key) > 14 else api_key
+            lines.append(f"🔑 <b>Key #{k_idx}:</b> <code>{html.escape(masked_k)}</code>")
+            try:
+                st_c, who_r = _mknetwork_api_request(api_key, "GET", "whoami", timeout=12)
+                if st_c == 200:
+                    d_who = who_r.get("data") or {}
+                    for fld in ("username", "name", "email", "balance", "rate_limit", "status", "active_numbers"):
+                        if fld in d_who and d_who[fld] is not None:
+                            lines.append(f"  • <b>{fld}:</b> <code>{html.escape(str(d_who[fld]))}</code>")
+                    if not any(fld in d_who for fld in ("username", "name", "email", "balance", "rate_limit")):
+                        lines.append(f"  🟢 Connected ({html.escape(str(who_r.get('message') or 'OK'))})")
+                else:
+                    lines.append(f"  ⚠️ Whoami HTTP {st_c}: <code>{html.escape(str(who_r.get('message') or 'error'))}</code>")
+            except Exception as _ex:
+                lines.append(f"  ❌ Error: <code>{html.escape(str(_ex))}</code>")
+            lines.append("━━━━━━━━━━━━━━━━━━")
+        # Live Radar preview from first key
+        try:
+            r_c, r_res = _mknetwork_api_request(keys[0], "GET", "radar", params={"limit": 8}, timeout=12)
+            if r_c == 200:
+                r_data = r_res.get("data")
+                r_items = r_data if isinstance(r_data, list) else (
+                    (r_data or {}).get("items")
+                    or (r_data or {}).get("messages")
+                    or (r_data or {}).get("radar")
+                    or (r_data or {}).get("results")
+                    or []
+                )
+                if r_items:
+                    lines.append("🛰 <b>LIVE RADAR (Latest):</b>")
+                    for ri in r_items[:8]:
+                        if isinstance(ri, dict):
+                            rc = ri.get("country") or "?"
+                            rn = ri.get("number") or ri.get("masked_number") or "?"
+                            rs = ri.get("service") or ri.get("sender") or ri.get("cli") or ""
+                            lines.append(f"  • {html.escape(str(rc))} {html.escape(str(rs))} — <code>{html.escape(str(rn))}</code>")
+        except Exception:
+            pass
+        edit_message(
+            chat_id,
+            msg_id,
+            render_body_text("\n".join(lines)),
+            reply_markup={"inline_keyboard": [
+                [{"text": "🔄 Refresh", "callback_data": "mk_stats", "style": "success"},
+                 {"text": "Back", "icon_custom_emoji_id": "5267490665117275176", "callback_data": "mknetwork_control", "style": "primary"}]
+            ]},
+        )
+
+    elif data == "manage_mk_srv":
+        kb = []
+        srvs = bot_settings.get("mknetwork_services", {})
+        for srv in srvs:
+            kb.append([_svc_btn(srv, f"mk_srv_{srv}", "primary")])
+        kb.append([{"text": "Add New Service", "icon_custom_emoji_id": "5420323438508155202", "callback_data": "mk_add_srv", "style": "success"}])
+        kb.append([{"text": "Back", "icon_custom_emoji_id": "5267490665117275176", "callback_data": "mknetwork_control", "style": "danger"}])
+        edit_message(chat_id, msg_id, render_body_text("📡 <b>MK Network Services Manager</b>\nManage your MK Network API v3 services below:"), reply_markup={"inline_keyboard": kb})
+
+    elif data == "mk_add_srv":
+        user_states[chat_id] = "wait_mk_srv_name"
+        temp_data[chat_id] = {"msg_id": msg_id}
+        edit_message(chat_id, msg_id, render_body_text("📝 Enter Service Name (e.g. FACEBOOK, WHATSAPP, GOOGLE):"), reply_markup=get_cancel_kb())
+
+    elif data.startswith("mk_srv_"):
+        srv = data[len("mk_srv_"):]
+        kb = []
+        countries = bot_settings.get("mknetwork_services", {}).get(srv, {})
+        flags_db = bot_settings.get("premium_flags", {})
+        for c in countries:
+            emoji_id = "5780471598922337683"
+            for flag_code, flag_data in flags_db.items():
+                iso = flag_data.get("iso", "").upper()
+                name = flag_data.get("name", "").upper()
+                if flag_code == c or _country_code_matches(c, iso, name):
+                    if "id" in flag_data:
+                        emoji_id = flag_data["id"]
+                        break
+            kb.append([{"text": f"{c} ({len(countries[c])} Ranges)", "icon_custom_emoji_id": emoji_id, "callback_data": f"mk_cnt_||{srv}||{c}", "style": "primary"}])
+        kb.append([{"text": "Add Country", "icon_custom_emoji_id": "5420323438508155202", "callback_data": f"mk_add_cnt_{srv}", "style": "success"}])
+        kb.append([{"text": "Delete Service", "icon_custom_emoji_id": "5422557736330106570", "callback_data": f"mk_del_srv_{srv}", "style": "danger"}])
+        kb.append([{"text": "Back", "icon_custom_emoji_id": "5267490665117275176", "callback_data": "manage_mk_srv", "style": "primary"}])
+        edit_message(chat_id, msg_id, render_body_text(f"📂 <b>MK Network Service: {srv}</b>\nManage countries for this service:"), reply_markup={"inline_keyboard": kb})
+
+    elif data.startswith("mk_add_cnt_"):
+        srv = data[len("mk_add_cnt_"):]
+        user_states[chat_id] = "wait_mk_cnt_name"
+        temp_data[chat_id] = {"msg_id": msg_id, "srv": srv}
+        edit_message(chat_id, msg_id, render_body_text(f"🌍 Enter Country Name or Code for <b>{srv}</b> (e.g. Sierra Leone, 232, SL):"), reply_markup=get_cancel_kb())
+
+    elif data.startswith("mk_cnt_||"):
+        _, srv, cnt = data.split("||", 2)
+        ranges = bot_settings.get("mknetwork_services", {}).get(srv, {}).get(cnt, [])
+        kb = []
+        row = []
+        for r_idx, r in enumerate(ranges):
+            row.append({"text": f"Delete {r}", "icon_custom_emoji_id": "5420130255174145507", "callback_data": f"mk_dr_||{r_idx}||{srv}||{cnt}", "style": "danger"})
+            if len(row) == 2:
+                kb.append(row)
+                row = []
+        if row:
+            kb.append(row)
+        kb.append([{"text": "Add Range(s)", "icon_custom_emoji_id": "5420323438508155202", "callback_data": f"mk_addr_||{srv}||{cnt}", "style": "success"}])
+        kb.append([{"text": "Delete Entire Country", "icon_custom_emoji_id": "5422557736330106570", "callback_data": f"mk_del_cnt_||{srv}||{cnt}", "style": "danger"}])
+        kb.append([{"text": "Back", "icon_custom_emoji_id": "5267490665117275176", "callback_data": f"mk_srv_{srv}", "style": "primary"}])
+        txt = f"📍 <b>MK Network: {srv} | {cnt}</b>\n\n<b>Total Ranges:</b> {len(ranges)}\n<i>Send MK Network range prefix (e.g. <code>23276345XXX</code>; multiple ranges separated by newline or comma).</i>"
+        edit_message(chat_id, msg_id, render_body_text(txt), reply_markup={"inline_keyboard": kb})
+
+    elif data.startswith("mk_addr_||"):
+        _, srv, cnt = data.split("||", 2)
+        user_states[chat_id] = "wait_mk_addr"
+        temp_data[chat_id] = {"msg_id": msg_id, "srv": srv, "cnt": cnt}
+        edit_message(
+            chat_id,
+            msg_id,
+            render_body_text(f"📝 Send the MK Network Range(s) for <b>{cnt}</b> (e.g. <code>23276345XXX</code>, X's optional):"),
+            reply_markup={"inline_keyboard": [[{"text": "Cancel", "icon_custom_emoji_id": "5267490665117275176", "callback_data": f"mk_cnt_||{srv}||{cnt}", "style": "danger"}]]},
+        )
+
+    elif data.startswith("mk_dr_||"):
+        _, r_idx_s, srv, cnt = data.split("||", 3)
+        r_idx = int(r_idx_s)
+        rng_list = bot_settings.get("mknetwork_services", {}).get(srv, {}).get(cnt, [])
+        if 0 <= r_idx < len(rng_list):
+            removed_rng = rng_list.pop(r_idx)
+            save_db()
+            answer_callback(call["id"], f"✅ Range {removed_rng} deleted!", show_alert=True)
+        handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": f"mk_cnt_||{srv}||{cnt}", "id": "internal"})
+
+    elif data.startswith("mk_del_srv_"):
+        srv = data[len("mk_del_srv_"):]
+        if srv in bot_settings.get("mknetwork_services", {}):
+            del bot_settings["mknetwork_services"][srv]
+        save_db()
+        handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": "manage_mk_srv", "id": "internal"})
+
+    elif data.startswith("mk_del_cnt_||"):
+        _, srv, cnt = data.split("||", 2)
+        if cnt in bot_settings.get("mknetwork_services", {}).get(srv, {}):
+            del bot_settings["mknetwork_services"][srv][cnt]
+        save_db()
+        handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": f"mk_srv_{srv}", "id": "internal"})
 
     elif data == "manage_fj":
         edit_message(chat_id, msg_id, render_body_text(f"{PEM['link']} <b>FORCE JOIN SYSTEM</b>\nManage channels below:"), reply_markup=fj_settings_keyboard())
@@ -12334,7 +12838,8 @@ def _handle_callback_inner(call):
         voltx_srvs  = set(bot_settings.get("voltx_services", {}).keys())
         stex_srvs   = set(bot_settings.get("stex_services",  {}).keys())
         ivasms_srvs = set(bot_settings.get("ivasms_services", {}).keys())
-        all_services = local_srvs.union(voltx_srvs).union(stex_srvs).union(ivasms_srvs)
+        mk_srvs     = set(bot_settings.get("mknetwork_services", {}).keys())
+        all_services = local_srvs.union(voltx_srvs).union(stex_srvs).union(ivasms_srvs).union(mk_srvs)
         # Hide services where every country is locked
         all_services = {s for s in all_services if _service_visible_to_users(s)}
         if not all_services:
@@ -12355,7 +12860,8 @@ def _handle_callback_inner(call):
         voltx_cnts  = set(bot_settings.get("voltx_services", {}).get(service, {}).keys())
         stex_cnts   = set(bot_settings.get("stex_services",  {}).get(service, {}).keys())
         ivasms_cnts = set(bot_settings.get("ivasms_services", {}).get(service, {}).keys())
-        all_countries = local_cnts.union(voltx_cnts).union(stex_cnts).union(ivasms_cnts)
+        mk_cnts     = set(bot_settings.get("mknetwork_services", {}).get(service, {}).keys())
+        all_countries = local_cnts.union(voltx_cnts).union(stex_cnts).union(ivasms_cnts).union(mk_cnts)
 
         # Filter out locked countries — users cannot see or select them
         all_countries = {c for c in all_countries if not is_country_locked(service, c)}
@@ -12504,7 +13010,8 @@ def _handle_callback_inner(call):
             voltx_cnts  = set(bot_settings.get("voltx_services", {}).get(service, {}).keys())
             stex_cnts   = set(bot_settings.get("stex_services",  {}).get(service, {}).keys())
             ivasms_cnts = set(bot_settings.get("ivasms_services", {}).get(service, {}).keys())
-            all_countries = local_cnts.union(voltx_cnts).union(stex_cnts).union(ivasms_cnts)
+            mk_cnts     = set(bot_settings.get("mknetwork_services", {}).get(service, {}).keys())
+            all_countries = local_cnts.union(voltx_cnts).union(stex_cnts).union(ivasms_cnts).union(mk_cnts)
             all_countries = {c for c in all_countries if not is_country_locked(service, c)}
             svc_disp2 = _svc_display_name(service)
             txt = render_body_text(f"🌐 Select a country for <b>{html.escape(svc_disp2)}</b>:")
@@ -12678,6 +13185,36 @@ def _handle_callback_inner(call):
                 fetched_nums = _fetch_from_ivasms(ivasms_keys, ivasms_srv_data, wanted_count)
                 if fetched_nums:
                     _used_api_source = "ivasms"
+                    total_assigned_stats += len(fetched_nums)
+
+            # If iVASMS gave nothing, try MK NETWORK API v3
+            if not fetched_nums:
+                mk_srv_data = bot_settings.get("mknetwork_services", {}).get(service, {}).get(country)
+                mk_keys = bot_settings.get("mknetwork_keys", [])
+                if mk_srv_data and mk_keys:
+                    mk_ranges = list(mk_srv_data)
+                    random.shuffle(mk_ranges)
+                    mk_att = 0
+                    mk_max_att = max(wanted_count * 3, len(mk_ranges) * len(mk_keys))
+                    mk_ridx = 0
+                    while len(fetched_nums) < wanted_count and mk_att < mk_max_att and mk_ranges:
+                        t_rng = mk_ranges[mk_ridx % len(mk_ranges)]
+                        mk_ridx += 1
+                        got_one = False
+                        for api_key in mk_keys:
+                            mk_att += 1
+                            try:
+                                fn = _mknetwork_reserve_number(api_key, t_rng, chat_id, service=service, country=country, timeout=12)
+                                if fn and fn not in fetched_nums:
+                                    fetched_nums.append(fn)
+                                    got_one = True
+                                    break
+                            except Exception:
+                                continue
+                        if not got_one and mk_att >= len(mk_ranges) * len(mk_keys) and not fetched_nums:
+                            break
+                if fetched_nums:
+                    _used_api_source = "mknetwork"
                     total_assigned_stats += len(fetched_nums)
 
             if not fetched_nums:
@@ -13344,6 +13881,247 @@ def ivasms_sms_listener():
         except Exception as _ivasms_outer_err:
             print(f"[iVASMS] outer loop error: {_ivasms_outer_err}")
         time.sleep(8)   # ~7.5 req/min per key — safely under iVASMS 10 req/min limit
+
+def mknetwork_sms_listener():
+    """
+    Polls MK NETWORK API v3 via POST /check/status in batches of up to 100
+    request_ids every 4 seconds. Keeps polling each number until expired or
+    not_found to catch multiple SMS messages, deduplicating permanently on sms_id.
+    """
+    while True:
+        try:
+            now_ts = time.time()
+            by_key = {}
+            expired_ids = []
+            with _mknetwork_lock:
+                for rid, info in list(_mknetwork_pending_requests.items()):
+                    if now_ts > info.get("expires_at", 0):
+                        expired_ids.append(rid)
+                        continue
+                    ak = info.get("api_key")
+                    if ak:
+                        by_key.setdefault(ak, []).append(rid)
+                for rid in expired_ids:
+                    _mknetwork_pending_requests.pop(rid, None)
+
+            if not by_key:
+                time.sleep(3)
+                continue
+
+            for api_key, req_ids in by_key.items():
+                for i in range(0, len(req_ids), 100):
+                    batch_ids = req_ids[i:i + 100]
+                    try:
+                        st_code, resp_data = _mknetwork_api_request(
+                            api_key, "POST", "check/status", payload={"request_ids": batch_ids}, timeout=15
+                        )
+                        if st_code == 429:
+                            break
+                        if st_code != 200:
+                            continue
+                        data_obj = resp_data.get("data") or {}
+                        results = data_obj.get("results") or []
+                        for item in results:
+                            if not isinstance(item, dict):
+                                continue
+                            rid = item.get("request_id")
+                            status = str(item.get("status") or "").lower()
+                            if status in ("expired", "not_found"):
+                                with _mknetwork_lock:
+                                    _mknetwork_pending_requests.pop(rid, None)
+                                continue
+                            if status not in ("success", "multiple"):
+                                continue
+
+                            with _mknetwork_lock:
+                                req_info = dict(_mknetwork_pending_requests.get(rid) or {})
+
+                            raw_num = str(
+                                item.get("full_number") or item.get("number") or req_info.get("number") or ""
+                            ).replace("+", "").replace(" ", "").replace("-", "").strip()
+                            if not raw_num:
+                                continue
+
+                            msgs = item.get("messages")
+                            entries = []
+                            if isinstance(msgs, list) and msgs:
+                                for m in msgs:
+                                    if isinstance(m, dict):
+                                        entries.append({
+                                            "sms_id": m.get("sms_id"),
+                                            "otp_code": m.get("otp_code"),
+                                            "full_sms": m.get("full_sms") or m.get("message") or "",
+                                            "received_at": m.get("received_at") or m.get("received_at_iso") or "",
+                                        })
+                            else:
+                                top_sms = item.get("full_sms") or ""
+                                top_otp = item.get("otp_code") or ""
+                                if top_sms or top_otp:
+                                    entries.append({
+                                        "sms_id": None,
+                                        "otp_code": top_otp,
+                                        "full_sms": top_sms,
+                                        "received_at": "",
+                                    })
+
+                            for ent in entries:
+                                msg_text = str(ent.get("full_sms") or "").strip()
+                                otp = str(ent.get("otp_code") or "").strip()
+                                if not otp and msg_text:
+                                    otp = extract_otp_code(msg_text) or ""
+                                if not otp:
+                                    continue
+                                if not msg_text:
+                                    msg_text = f"OTP: {otp}"
+
+                                sms_id = ent.get("sms_id")
+                                if sms_id:
+                                    unique_id = f"MKNET_{sms_id}"
+                                else:
+                                    fp = hashlib.md5(f"{rid}|{raw_num}|{otp}|{msg_text}".encode("utf-8")).hexdigest()[:16]
+                                    unique_id = f"MKNET_{rid}_{fp}"
+                                if not _otp_mark(unique_id):
+                                    continue
+
+                                app_name = req_info.get("service") or detect_service(msg_text) or "MK Network"
+                                char, iso = get_flag_and_code(raw_num)
+                                app_full_name, prem_app_html = get_service_info_html(app_name, msg_text)
+
+                                recent_traffic.append({
+                                    "service": app_full_name, "iso": iso,
+                                    "flag": char, "number": raw_num, "time": time.time()
+                                })
+                                try:
+                                    _mk_d = datetime.now().strftime("%Y-%m-%d")
+                                    if today_stats.get("date") != _mk_d:
+                                        today_stats.update({"date": _mk_d, "earned": 0.0, "by_service": {}})
+                                    _mk_s = (app_full_name or "Unknown").strip()
+                                    _mk_i = iso or "??"
+                                    today_stats["by_service"].setdefault(_mk_s, {})
+                                    today_stats["by_service"][_mk_s][_mk_i] = today_stats["by_service"][_mk_s].get(_mk_i, 0) + 1
+                                except Exception:
+                                    pass
+
+                                display_num = f"+{raw_num}" if not str(raw_num).startswith("+") else str(raw_num)
+                                display_msg = _build_otp_group_msg(display_num, otp, msg_text, app_full_name, prem_app_html, iso)
+
+                                for fw in bot_settings.get("fw_groups", []):
+                                    try:
+                                        kb = build_otp_fw_kb(otp, fw)
+                                        _enqueue_otp_send(send_otp_message, fw["chat_id"], display_msg, {"inline_keyboard": kb})
+                                    except Exception as e:
+                                        print(f"[MKNET OTP] fw_group send failed ({fw.get('chat_id')}): {e}")
+
+                                # Record OTP into matching active bulk sessions
+                                try:
+                                    _now_rec = time.time()
+                                    _upd_bulk = []
+                                    with bulk_sessions_lock:
+                                        for bs in bulk_sessions.values():
+                                            if bs.get("expires_at", 0) >= _now_rec and any(_numbers_match(_clean_num_str(bn), raw_num) for bn in bs.get("numbers", [])):
+                                                _entry = {"number": display_num, "otp": str(otp), "message": str(msg_text), "ts": _now_rec}
+                                                if not any(o.get("number") == _entry["number"] and o.get("otp") == _entry["otp"] and abs(_now_rec - o.get("ts", 0)) < 5 for o in bs.get("otps", [])):
+                                                    bs.setdefault("otps", []).append(_entry)
+                                                    _upd_bulk.append(dict(bs))
+                                    for _ubs in _upd_bulk:
+                                        _bulk_save_session(_ubs)
+                                except Exception:
+                                    pass
+
+                                owner_id = None
+                                owner_service = req_info.get("service")
+                                owner_country = req_info.get("country")
+                                best_assigned_at = -1
+
+                                for uid, session_data in list(user_active_sessions.items()):
+                                    for act_num in session_data.get("nums", []):
+                                        act_clean = str(act_num).replace("+", "").replace(" ", "").replace("-", "").strip()
+                                        if _numbers_match(act_clean, raw_num):
+                                            ts_at = session_data.get("assigned_at", 0)
+                                            if ts_at >= best_assigned_at:
+                                                best_assigned_at = ts_at
+                                                owner_id = uid
+                                                owner_service = session_data.get("service") or owner_service
+                                                owner_country = session_data.get("country") or owner_country
+                                            break
+
+                                if not owner_id:
+                                    _now_b = time.time()
+                                    with bulk_sessions_lock:
+                                        _matched_b = [
+                                            bs for bs in bulk_sessions.values()
+                                            if bs.get("expires_at", 0) >= _now_b
+                                            and any(_numbers_match(_clean_num_str(bn), raw_num) for bn in bs.get("numbers", []))
+                                        ]
+                                    if _matched_b:
+                                        _best_b = max(_matched_b, key=lambda b: b.get("created_at", 0))
+                                        owner_id = _best_b["user_id"]
+                                        owner_service = _best_b.get("service") or owner_service
+                                        owner_country = _best_b.get("country") or owner_country
+
+                                if not owner_id and req_info.get("user_id"):
+                                    owner_id = req_info["user_id"]
+
+                                if not owner_id:
+                                    _old = _find_released_owner(raw_num)
+                                    if _old:
+                                        owner_id = _old["uid"]
+                                        owner_service = _old.get("service") or owner_service
+                                        owner_country = _old.get("country") or owner_country
+
+                                if not owner_id:
+                                    for mk_n, n_owner in list(mknetwork_assigned_numbers.items()):
+                                        if _numbers_match(str(mk_n), raw_num):
+                                            owner_id = n_owner
+                                            break
+
+                                reward = 0.0
+                                if owner_id:
+                                    if owner_service:
+                                        o_app_full, o_prem_html = get_service_info_html(owner_service)
+                                    else:
+                                        o_app_full, o_prem_html = app_full_name, prem_app_html
+
+                                    inbox_msg = _build_otp_inbox_msg(display_num, otp, msg_text, o_app_full, o_prem_html, iso)
+                                    inbox_kb = [[{"text": f"{otp}", "icon_custom_emoji_id": "6068830682359010545",
+                                                  "copy_text": {"text": otp}, "style": "primary"}]]
+
+                                    reward = get_service_otp_reward(o_app_full, owner_country, owner_service)
+                                    if reward > 0:
+                                        update_balance(owner_id, reward)
+                                        inbox_kb.append([{"text": f"Added {format_currency(reward)}",
+                                                          "icon_custom_emoji_id": "5409048419211682843",
+                                                          "callback_data": "ignore", "style": "success"}])
+                                    pay_ref_commission(owner_id, reward)
+                                    at_log_otp(owner_id, raw_num, owner_service or o_app_full, owner_country, reward)
+
+                                    _mk_today = datetime.now().strftime("%Y-%m-%d")
+                                    if today_stats.get("date") != _mk_today:
+                                        today_stats.update({"date": _mk_today, "earned": 0.0, "by_service": {}})
+                                    today_stats["earned"] = today_stats.get("earned", 0.0) + reward
+
+                                    _enqueue_otp_send(send_otp_message, owner_id, inbox_msg, {"inline_keyboard": inbox_kb})
+
+                                    def _update_db(oid=owner_id):
+                                        try:
+                                            with db_lock:
+                                                conn = get_db_conn()
+                                                conn.execute("UPDATE users SET total_otps=total_otps+1 WHERE user_id=?", (oid,))
+                                                conn.commit()
+                                                conn.close()
+                                            if oid in user_cache:
+                                                user_cache[oid]["total_otps"] = user_cache[oid].get("total_otps", 0) + 1
+                                            lb_record_otp(oid)
+                                        except Exception:
+                                            pass
+                                    _enqueue_otp_send(_update_db)
+
+                                _admin_otp_log(raw_num, otp, app_full_name, f"MK Network v3 (…{str(api_key)[-4:]})", owner_id, (reward if owner_id else 0.0), owner_service, iso)
+                    except Exception as _mk_batch_err:
+                        print(f"[MKNET] poll error: {_mk_batch_err}", flush=True)
+        except Exception as _mk_outer_err:
+            print(f"[MKNET] outer loop error: {_mk_outer_err}", flush=True)
+        time.sleep(4)   # Poll every 4s (recommended 3-5s window in MK Network API v3)
 
 def global_sms_listener():
     # Nexa SMS polling removed — panels handled by panel_monitor_thread and scraper2
@@ -14402,6 +15180,7 @@ def main():
     threading.Thread(target=voltx_sms_listener,  daemon=True).start()
     threading.Thread(target=stex_sms_listener,   daemon=True).start()
     threading.Thread(target=ivasms_sms_listener, daemon=True).start()
+    threading.Thread(target=mknetwork_sms_listener, daemon=True, name="mknetwork-sms").start()
     threading.Thread(target=scheduled_upload_worker, daemon=True, name="sched-upload").start()
     threading.Thread(target=user_log_worker, daemon=True, name="user-log").start()
     print("📡 Background APIs & Global SMS Listener Started!", flush=True)
