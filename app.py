@@ -204,6 +204,12 @@ os.makedirs(NUMBERS_DIR, exist_ok=True)
 db_lock = threading.Lock()
 number_batches_lock = threading.Lock()  # guards number_batches mutations (select + delete must be atomic)
 
+try:
+    from firebase_sync import firebase_sync as _firebase_sync
+except Exception as _fb_imp_err:
+    print(f"⚠️ [Firebase] Module import warning: {_fb_imp_err}", flush=True)
+    _firebase_sync = None
+
 def get_db_conn():
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
@@ -354,6 +360,9 @@ def init_db():
         conn.commit()
         conn.close()
     print("✅ SQLite Database Ready! (data/bot.db)")
+
+if _firebase_sync is not None and _firebase_sync.enabled:
+    _firebase_sync.restore_db_from_firebase(DB_PATH, db_lock=db_lock)
 
 init_db()
 
@@ -2321,23 +2330,27 @@ def save_local_db():
         pass
 
 _save_db_running = threading.Event()
+_save_db_dirty = threading.Event()
 
 def save_db():
-    """Fire-and-forget DB save — skip if one is already in flight."""
+    """Fire-and-forget DB save with dirty-retry so concurrent mutations are never lost."""
+    _save_db_dirty.set()
     if _save_db_running.is_set():
-        return  # previous save still running; skip to avoid thread pile-up
-    # BUG FIX: set the flag HERE (before spawning) to close the race window
-    # between the is_set() check above and the .set() that was previously
-    # inside _run(). Two concurrent callers could both pass is_set()=False
-    # before either thread had a chance to call .set(), starting two parallel
-    # save threads and corrupting the DB. Setting it synchronously here
-    # eliminates that window entirely.
+        return  # active saver will loop and pick up _save_db_dirty
     _save_db_running.set()
     def _run():
         try:
-            save_local_db()
+            while True:
+                _save_db_dirty.clear()
+                save_local_db()
+                if _firebase_sync is not None and _firebase_sync.enabled:
+                    _firebase_sync.mark_dirty()
+                if not _save_db_dirty.is_set():
+                    break
         finally:
             _save_db_running.clear()
+            if _save_db_dirty.is_set():
+                save_db()
     threading.Thread(target=_run, daemon=True, name="save-db").start()
 
 def _fs_sanitize(s):
@@ -2526,7 +2539,7 @@ user_cooldowns = {}
 # arrives within a short window of the first.
 _recent_callbacks = {}
 _recent_callbacks_lock = threading.Lock()
-_CALLBACK_DEBOUNCE_SEC = 0.8
+_CALLBACK_DEBOUNCE_SEC = 0.3
 
 def _is_duplicate_callback(chat_id, data, message_id=None):
     now = time.time()
@@ -2929,12 +2942,39 @@ def api_call(method, payload=None, _retry=3, _timeout=10, _session=None):
             return {}
     return {}
 
+_tg_strip_custom_emoji = False
+_tg_strip_btn_style = False
+
+
 def _strip_tg_emojis(txt: str) -> str:
     if not isinstance(txt, str):
         return txt
     return re.sub(r'<tg-emoji\b[^>]*>(.*?)</tg-emoji>', r'\1', txt, flags=re.DOTALL)
 
-def _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=False):
+
+def _truncate_tg_text(txt, limit: int = 4090) -> str:
+    if not isinstance(txt, str):
+        txt = str(txt or "")
+    if len(txt) <= limit:
+        return txt
+    cut = txt[:limit - 12]
+    # Avoid splitting inside an open HTML tag
+    last_lt = cut.rfind("<")
+    last_gt = cut.rfind(">")
+    if last_lt > last_gt:
+        cut = cut[:last_lt]
+    return cut + "\n…(trimmed)"
+
+
+def _trim_cb_data(val: str) -> str:
+    s = str(val or "")
+    raw = s.encode("utf-8")
+    if len(raw) <= 64:
+        return s
+    return raw[:64].decode("utf-8", errors="ignore")
+
+
+def _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=False, strip_copy_text=False):
     if not isinstance(reply_markup, dict):
         return reply_markup
     import copy
@@ -2954,6 +2994,12 @@ def _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=False):
                         btn.pop("icon_custom_emoji_id", None)
                     if strip_style:
                         btn.pop("style", None)
+                    if strip_copy_text and "copy_text" in btn:
+                        btn.pop("copy_text", None)
+                        if not any(k in btn for k in ("callback_data", "url", "web_app", "switch_inline_query", "switch_inline_query_current_chat")):
+                            btn["callback_data"] = "ignore"
+                    if "callback_data" in btn:
+                        btn["callback_data"] = _trim_cb_data(btn["callback_data"])
                     if "url" in btn:
                         u = str(btn.get("url") or "").strip()
                         if not u.startswith(("http://", "https://", "tg://")):
@@ -2962,44 +3008,81 @@ def _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=False):
             if cleaned_row:
                 cleaned_rows.append(cleaned_row)
         rm[key] = cleaned_rows
+    if "inline_keyboard" in rm and not rm["inline_keyboard"]:
+        return None
+    if "keyboard" in rm and not rm["keyboard"]:
+        return None
     return rm
 
+
+def _learn_tg_400_capabilities(desc: str, stage: int):
+    global _tg_strip_custom_emoji, _tg_strip_btn_style
+    d = str(desc or "").upper()
+    if any(k in d for k in ("CUSTOM_EMOJI", "DOCUMENT_INVALID", "EMOJI_INVALID")):
+        _tg_strip_custom_emoji = True
+    if any(k in d for k in ("STYLE", "BUTTON_TYPE_INVALID")):
+        if stage >= 1:
+            _tg_strip_btn_style = True
+        else:
+            _tg_strip_custom_emoji = True
+
+
 def send_message(chat_id, text, reply_markup=None, parse_mode="HTML"):
-    payload = {"chat_id": chat_id, "text": text, "parse_mode": parse_mode, "disable_web_page_preview": True}
-    if reply_markup:
-        payload["reply_markup"] = reply_markup
+    global _tg_strip_custom_emoji, _tg_strip_btn_style
+    safe_text = _truncate_tg_text(_strip_tg_emojis(text) if _tg_strip_custom_emoji else text)
+    init_rm = (
+        _clean_reply_markup_copy(reply_markup, strip_emoji=_tg_strip_custom_emoji, strip_style=_tg_strip_btn_style)
+        if reply_markup and (_tg_strip_custom_emoji or _tg_strip_btn_style)
+        else _clean_reply_markup_copy(reply_markup, strip_emoji=False, strip_style=False) if reply_markup else None
+    )
+    payload = {"chat_id": chat_id, "text": safe_text, "parse_mode": parse_mode, "disable_web_page_preview": True}
+    if init_rm:
+        payload["reply_markup"] = init_rm
     res = api_call("sendMessage", payload)
     if res.get("ok"):
         return res
     if res.get("error_code") == 400:
-        print(f"[sendMessage 400] chat={chat_id} err={res.get('description')} -> retrying fallback", flush=True)
+        desc0 = str(res.get("description", ""))
+        _learn_tg_400_capabilities(desc0, stage=0)
+        print(f"[sendMessage 400] chat={chat_id} err={desc0} -> retrying fallback", flush=True)
+        fb1_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=False) if reply_markup else None
         fb1 = {
             "chat_id": chat_id,
-            "text": _strip_tg_emojis(text),
+            "text": _truncate_tg_text(_strip_tg_emojis(text)),
             "parse_mode": parse_mode,
             "disable_web_page_preview": True,
         }
-        if reply_markup:
-            fb1["reply_markup"] = _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=False)
+        if fb1_rm:
+            fb1["reply_markup"] = fb1_rm
         res1 = api_call("sendMessage", fb1)
         if res1.get("ok"):
+            _tg_strip_custom_emoji = True
             return res1
         if res1.get("error_code") == 400:
+            _learn_tg_400_capabilities(str(res1.get("description", "")), stage=1)
+            fb2_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=True) if reply_markup else None
             fb2 = {
                 "chat_id": chat_id,
-                "text": _strip_tg_emojis(text),
+                "text": _truncate_tg_text(_strip_tg_emojis(text)),
                 "parse_mode": parse_mode,
                 "disable_web_page_preview": True,
             }
-            if reply_markup:
-                fb2["reply_markup"] = _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=True)
+            if fb2_rm:
+                fb2["reply_markup"] = fb2_rm
             res2 = api_call("sendMessage", fb2)
             if res2.get("ok"):
+                _tg_strip_custom_emoji = True
+                _tg_strip_btn_style = True
                 return res2
             if res2.get("error_code") == 400:
-                fb3 = {"chat_id": chat_id, "text": re.sub(r'<[^>]+>', '', _strip_tg_emojis(text)), "disable_web_page_preview": True}
-                if "reply_markup" in fb2:
-                    fb3["reply_markup"] = fb2["reply_markup"]
+                fb3_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=True, strip_copy_text=True) if reply_markup else None
+                fb3 = {
+                    "chat_id": chat_id,
+                    "text": _truncate_tg_text(re.sub(r'<[^>]+>', '', _strip_tg_emojis(text))),
+                    "disable_web_page_preview": True,
+                }
+                if fb3_rm:
+                    fb3["reply_markup"] = fb3_rm
                 return api_call("sendMessage", fb3)
             return res2
         return res1
@@ -3090,30 +3173,81 @@ def send_photo(chat_id, photo_url_or_file_id, caption="", reply_markup=None, par
     return api_call("sendPhoto", payload)
 
 def edit_message(chat_id, message_id, text, reply_markup=None, parse_mode="HTML"):
-    payload = {"chat_id": chat_id, "message_id": message_id, "text": text, "parse_mode": parse_mode, "disable_web_page_preview": True}
-    if reply_markup:
-        payload["reply_markup"] = reply_markup
+    global _tg_strip_custom_emoji, _tg_strip_btn_style
+    safe_text = _truncate_tg_text(_strip_tg_emojis(text) if _tg_strip_custom_emoji else text)
+    init_rm = (
+        _clean_reply_markup_copy(reply_markup, strip_emoji=_tg_strip_custom_emoji, strip_style=_tg_strip_btn_style)
+        if reply_markup and (_tg_strip_custom_emoji or _tg_strip_btn_style)
+        else _clean_reply_markup_copy(reply_markup, strip_emoji=False, strip_style=False) if reply_markup else None
+    )
+    payload = {"chat_id": chat_id, "message_id": message_id, "text": safe_text, "parse_mode": parse_mode, "disable_web_page_preview": True}
+    if init_rm:
+        payload["reply_markup"] = init_rm
     res = api_call("editMessageText", payload)
     if res.get("ok"):
         return res
     desc = str(res.get("description", ""))
-    if res.get("error_code") == 400 and "message is not modified" not in desc.lower():
+    desc_low = desc.lower()
+    if "message is not modified" in desc_low:
+        return res
+    if res.get("error_code") == 400 and any(
+        k in desc_low for k in ("message to edit not found", "message can't be edited", "there is no text in the message to edit")
+    ):
+        return send_message(chat_id, text, reply_markup=reply_markup, parse_mode=parse_mode)
+    if res.get("error_code") == 400:
+        _learn_tg_400_capabilities(desc, stage=0)
+        print(f"[editMessageText 400] chat={chat_id} msg={message_id} err={desc} -> retrying fallback", flush=True)
+        fb1_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=False) if reply_markup else None
         fb1 = {
             "chat_id": chat_id,
             "message_id": message_id,
-            "text": _strip_tg_emojis(text),
+            "text": _truncate_tg_text(_strip_tg_emojis(text)),
             "parse_mode": parse_mode,
             "disable_web_page_preview": True,
         }
-        if reply_markup:
-            fb1["reply_markup"] = _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=False)
+        if fb1_rm:
+            fb1["reply_markup"] = fb1_rm
         res1 = api_call("editMessageText", fb1)
         if res1.get("ok"):
+            _tg_strip_custom_emoji = True
             return res1
-        if res1.get("error_code") == 400 and reply_markup:
-            fb2 = dict(fb1)
-            fb2["reply_markup"] = _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=True)
-            return api_call("editMessageText", fb2)
+        desc1_low = str(res1.get("description", "")).lower()
+        if "message is not modified" in desc1_low:
+            return res1
+        if res1.get("error_code") == 400:
+            _learn_tg_400_capabilities(str(res1.get("description", "")), stage=1)
+            fb2_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=True) if reply_markup else None
+            fb2 = {
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "text": _truncate_tg_text(_strip_tg_emojis(text)),
+                "parse_mode": parse_mode,
+                "disable_web_page_preview": True,
+            }
+            if fb2_rm:
+                fb2["reply_markup"] = fb2_rm
+            res2 = api_call("editMessageText", fb2)
+            if res2.get("ok"):
+                _tg_strip_custom_emoji = True
+                _tg_strip_btn_style = True
+                return res2
+            if "message is not modified" in str(res2.get("description", "")).lower():
+                return res2
+            if res2.get("error_code") == 400:
+                fb3_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=True, strip_copy_text=True) if reply_markup else None
+                fb3 = {
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                    "text": _truncate_tg_text(re.sub(r'<[^>]+>', '', _strip_tg_emojis(text))),
+                    "disable_web_page_preview": True,
+                }
+                if fb3_rm:
+                    fb3["reply_markup"] = fb3_rm
+                res3 = api_call("editMessageText", fb3)
+                if res3.get("ok") or "message is not modified" in str(res3.get("description", "")).lower():
+                    return res3
+                return send_message(chat_id, text, reply_markup=reply_markup, parse_mode=parse_mode)
+            return res2
         return res1
     return res
 
@@ -6195,6 +6329,8 @@ def database_management_keyboard():
          {"text": "Upload Database", "icon_custom_emoji_id": "5445355530111437729", "callback_data": "upload_database", "style": "primary"}],
         [{"text": "Full Backup", "icon_custom_emoji_id": "5257969839313526622", "callback_data": "fbk_download", "style": "success"},
          {"text": "Full Restore", "icon_custom_emoji_id": "5445355530111437729", "callback_data": "fbk_restore", "style": "primary"}],
+        [{"text": "🔥 Firebase Sync Now", "callback_data": "fb_sync_now", "style": "success"},
+         {"text": "☁️ Firebase Restore", "callback_data": "fb_restore_prompt", "style": "primary"}],
         [{"text": "Back", "icon_custom_emoji_id": "5267490665117275176", "callback_data": "system_settings", "style": "danger"}]
     ]}
 
@@ -9838,6 +9974,9 @@ def _handle_withdrawal_history_callback(call):
 
 
 def handle_callback(call):
+    if call.get("id") == "internal":
+        _handle_callback_inner(call)
+        return
     _tl.cb_answered = False
     try:
         _handle_callback_inner(call)
@@ -10576,16 +10715,93 @@ def _handle_callback_inner(call):
             _conn_tmp = get_db_conn()
             _ucnt = _conn_tmp.execute("SELECT COUNT(*) FROM users").fetchone()[0]
             _conn_tmp.close()
+        _fb_st = _firebase_sync.get_status() if _firebase_sync else {"enabled": False, "error": "module unavailable"}
+        if _fb_st.get("enabled"):
+            _fb_line = (
+                f"🔥 Firebase Cloud: <b>🟢 Connected</b> (<code>{html.escape(str(_fb_st.get('project_id', '')))}</code>)\n"
+                f"☁️ Syncs: <b>{_fb_st.get('sync_count', 0)}</b> | Size: <b>{_fb_st.get('gz_kb', 0)} KB</b> | Last: <code>{html.escape(str(_fb_st.get('last_sync_iso', '')))}</code>\n"
+            )
+            if _fb_st.get("error"):
+                _fb_line += f"⚠️ Last FB Error: <code>{html.escape(str(_fb_st.get('error'))[:120])}</code>\n"
+        else:
+            _fb_line = (
+                f"🔥 Firebase Cloud: <b>🟡 Not Configured</b>\n"
+                f"<i>Set FIREBASE_SERVICE_ACCOUNT_B64 in Render Environment to enable auto cloud sync.</i>\n"
+            )
         edit_message(chat_id, msg_id, render_body_text(
             f"{PEM['file']} <b>DATABASE MANAGEMENT</b>\n"
             f"— — — — — — — — — —\n"
             f"{PEM['user']} Total Users: <b>{_ucnt}</b>\n"
             f"{PEM['ok']} DB Path: <code>{DB_PATH}</code>\n"
+            f"{_fb_line}"
             f"— — — — — — — — — —\n"
             f"<i>Download / Upload: users, balances, referrals and withdrawals only.\n"
-            f"Full Backup / Restore: everything (users, history, panels, groups, prices, settings). "
-            f"No numbers are ever included or restored.</i>"
+            f"Full Backup / Restore: everything (users, history, panels, groups, prices, settings).\n"
+            f"Firebase Sync: auto-saves ALL bot data to Firebase Realtime Database so restarts never lose data.</i>"
         ), reply_markup=database_management_keyboard())
+
+    elif data == "fb_sync_now":
+        if not is_admin(chat_id):
+            answer_callback(call["id"], "🚫 Admins only!", show_alert=True)
+            return
+        if not _firebase_sync or not _firebase_sync.enabled:
+            answer_callback(call["id"], "⚠️ Firebase credentials not set in environment!", show_alert=True)
+            return
+        answer_callback(call["id"], "⏳ Syncing all bot data to Firebase...")
+        try:
+            save_local_db()
+            _res_fb = _firebase_sync.sync_now(force=True)
+            if _res_fb.get("ok"):
+                send_message(chat_id, render_body_text(
+                    f"🔥 <b>Firebase Cloud Sync Complete!</b>\n"
+                    f"• Project: <code>{html.escape(_firebase_sync.project_id)}</code>\n"
+                    f"• Vault Size: <b>{round(_res_fb.get('gz_bytes', 0)/1024, 1)} KB</b> (raw {round(_res_fb.get('raw_bytes', 0)/1024, 1)} KB)\n"
+                    f"• Updated: <code>{html.escape(str(_res_fb.get('updated_iso', '')))}</code>"
+                ))
+            else:
+                send_message(chat_id, render_body_text(f"❌ <b>Firebase Sync Failed:</b> <code>{html.escape(str(_res_fb.get('error') or _res_fb.get('reason')))}</code>"))
+        except Exception as _fbe:
+            send_message(chat_id, render_body_text(f"❌ <b>Firebase Sync Error:</b> <code>{html.escape(str(_fbe))}</code>"))
+        handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": "database_management", "id": "internal"})
+
+    elif data == "fb_restore_prompt":
+        if not is_admin(chat_id):
+            answer_callback(call["id"], "🚫 Admins only!", show_alert=True)
+            return
+        if not _firebase_sync or not _firebase_sync.enabled:
+            answer_callback(call["id"], "⚠️ Firebase credentials not set in environment!", show_alert=True)
+            return
+        edit_message(chat_id, msg_id, render_body_text(
+            "☁️ <b>Restore Full Database from Firebase?</b>\n\n"
+            "This will download the latest cloud snapshot from Firebase Realtime Database and reload all users, balances, panels, API keys, numbers, and settings."
+        ), reply_markup={"inline_keyboard": [
+            [{"text": "✅ Confirm Firebase Restore", "callback_data": "fb_restore_confirm", "style": "success"}],
+            [{"text": "❌ Cancel", "callback_data": "database_management", "style": "danger"}]
+        ]})
+
+    elif data == "fb_restore_confirm":
+        if not is_admin(chat_id):
+            answer_callback(call["id"], "🚫 Admins only!", show_alert=True)
+            return
+        if not _firebase_sync or not _firebase_sync.enabled:
+            answer_callback(call["id"], "⚠️ Firebase not configured!", show_alert=True)
+            return
+        answer_callback(call["id"], "⏳ Restoring from Firebase...")
+        _r_fb = _firebase_sync.restore_db_from_firebase(DB_PATH, db_lock=db_lock, force=True)
+        if _r_fb.get("restored"):
+            user_cache.clear()
+            pending_withdrawals.clear()
+            user_active_sessions.clear()
+            load_db()
+            edit_message(chat_id, msg_id, render_body_text(
+                f"✅ <b>Firebase Restore Complete!</b>\n"
+                f"• Restored: <b>{round(_r_fb.get('raw_bytes', 0)/1024, 1)} KB</b>\n"
+                f"• Snapshot Time: <code>{html.escape(str(_r_fb.get('updated_iso', '')))}</code>"
+            ), reply_markup=database_management_keyboard())
+        else:
+            edit_message(chat_id, msg_id, render_body_text(
+                f"⚠️ <b>Firebase Restore Skipped/Failed:</b> <code>{html.escape(str(_r_fb.get('error') or _r_fb.get('reason')))}</code>"
+            ), reply_markup=database_management_keyboard())
 
     elif data == "dl_database":
         if not is_admin(chat_id):
@@ -10813,7 +11029,7 @@ def _handle_callback_inner(call):
         if b_id not in number_batches:
             save_db()
             answer_callback(call["id"], "✅ File deleted!", show_alert=True)
-            handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": "delete_files", "id": call["id"]})
+            handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": "delete_files", "id": "internal"})
 
     elif data == "show_used":
         kb = {"inline_keyboard": [
@@ -11108,7 +11324,7 @@ def _handle_callback_inner(call):
         handle_callback({
             "message": {"chat": {"id": chat_id}, "message_id": msg_id},
             "data": f"nl_svc_{service}",
-            "id": call["id"]
+            "id": "internal"
         })
         return
 
@@ -11440,7 +11656,7 @@ def _handle_callback_inner(call):
             del bot_settings["voltx_keys"][idx]
             save_db()
             answer_callback(call["id"], "✅ Voltx Key Deleted!", show_alert=True)
-            handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": "view_voltx_keys", "id": call["id"]})
+            handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": "view_voltx_keys", "id": "internal"})
 
     elif data == "voltx_search_country":
         kb = []
@@ -11461,7 +11677,7 @@ def _handle_callback_inner(call):
             del bot_settings["voltx_search_countries"][idx]
             save_db()
             answer_callback(call["id"], "✅ Voltx Range Deleted!", show_alert=True)
-            handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": "voltx_search_country", "id": call["id"]})
+            handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": "voltx_search_country", "id": "internal"})
 
     elif data == "manage_voltx_srv":
         kb = []
@@ -11533,20 +11749,20 @@ def _handle_callback_inner(call):
             bot_settings["voltx_services"][srv][cnt].remove(rng)
             save_db()
             answer_callback(call["id"], f"✅ Range {rng} deleted!", show_alert=True)
-        handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": f"vx_cnt_{srv}_{cnt}", "id": call["id"]})
+        handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": f"vx_cnt_{srv}_{cnt}", "id": "internal"})
 
     elif data.startswith("vx_del_srv_"):
         srv = data.replace("vx_del_srv_", "")
         if srv in bot_settings["voltx_services"]: del bot_settings["voltx_services"][srv]
         save_db()
-        handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": "manage_voltx_srv", "id": call["id"]})
+        handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": "manage_voltx_srv", "id": "internal"})
 
     elif data.startswith("vx_del_cnt_"):
         parts = data.split("_")
         srv, cnt = parts[3], parts[4]
         if cnt in bot_settings["voltx_services"].get(srv, {}): del bot_settings["voltx_services"][srv][cnt]
         save_db()
-        handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": f"vx_srv_{srv}", "id": call["id"]})
+        handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": f"vx_srv_{srv}", "id": "internal"})
 
     # ═══════════════════════════════════════════════════
     # STEX SMS PANEL — same logic as Voltx, different API
@@ -11573,7 +11789,7 @@ def _handle_callback_inner(call):
             del bot_settings["stex_keys"][idx]
             save_db()
             answer_callback(call["id"], "✅ STEX Key Deleted!", show_alert=True)
-            handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": "view_stex_keys", "id": call["id"]})
+            handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": "view_stex_keys", "id": "internal"})
 
     elif data == "stex_search_country":
         kb = []
@@ -11594,7 +11810,7 @@ def _handle_callback_inner(call):
             del bot_settings["stex_search_countries"][idx]
             save_db()
             answer_callback(call["id"], "✅ STEX Range Deleted!", show_alert=True)
-            handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": "stex_search_country", "id": call["id"]})
+            handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": "stex_search_country", "id": "internal"})
 
     elif data == "manage_stex_srv":
         kb = []
@@ -11665,20 +11881,20 @@ def _handle_callback_inner(call):
             bot_settings["stex_services"][srv][cnt].remove(rng)
             save_db()
             answer_callback(call["id"], f"✅ Range {rng} deleted!", show_alert=True)
-        handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": f"stx_cnt_{srv}_{cnt}", "id": call["id"]})
+        handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": f"stx_cnt_{srv}_{cnt}", "id": "internal"})
 
     elif data.startswith("stx_del_srv_"):
         srv = data.replace("stx_del_srv_", "")
         if srv in bot_settings["stex_services"]: del bot_settings["stex_services"][srv]
         save_db()
-        handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": "manage_stex_srv", "id": call["id"]})
+        handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": "manage_stex_srv", "id": "internal"})
 
     elif data.startswith("stx_del_cnt_"):
         parts = data.split("_")
         srv, cnt = parts[3], parts[4]
         if cnt in bot_settings["stex_services"].get(srv, {}): del bot_settings["stex_services"][srv][cnt]
         save_db()
-        handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": f"stx_srv_{srv}", "id": call["id"]})
+        handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": f"stx_srv_{srv}", "id": "internal"})
 
     # ═══════════════════════════════════════════════════
     # iVASMS PANEL — REST API v1 (Bearer token, GET /numbers, /messages, /statistics)
@@ -11705,7 +11921,7 @@ def _handle_callback_inner(call):
             del bot_settings["ivasms_keys"][idx]
             save_db()
             answer_callback(call["id"], "✅ iVASMS Key Deleted!", show_alert=True)
-            handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": "view_ivasms_keys", "id": call["id"]})
+            handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": "view_ivasms_keys", "id": "internal"})
 
     elif data == "ivasms_search_country":
         kb = []
@@ -11726,7 +11942,7 @@ def _handle_callback_inner(call):
             del bot_settings["ivasms_search_countries"][idx]
             save_db()
             answer_callback(call["id"], "✅ iVASMS Range Deleted!", show_alert=True)
-            handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": "ivasms_search_country", "id": call["id"]})
+            handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": "ivasms_search_country", "id": "internal"})
 
     elif data == "ivasms_stats":
         keys = bot_settings.get("ivasms_keys", [])
@@ -11838,19 +12054,19 @@ def _handle_callback_inner(call):
             removed_rng = rng_list.pop(r_idx)
             save_db()
             answer_callback(call["id"], f"✅ Range {removed_rng} deleted!", show_alert=True)
-        handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": f"ivs_cnt_||{srv}||{cnt}", "id": call["id"]})
+        handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": f"ivs_cnt_||{srv}||{cnt}", "id": "internal"})
 
     elif data.startswith("ivs_del_srv_"):
         srv = data[len("ivs_del_srv_"):]
         if srv in bot_settings.get("ivasms_services", {}): del bot_settings["ivasms_services"][srv]
         save_db()
-        handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": "manage_ivasms_srv", "id": call["id"]})
+        handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": "manage_ivasms_srv", "id": "internal"})
 
     elif data.startswith("ivs_del_cnt_||"):
         _, srv, cnt = data.split("||", 2)
         if cnt in bot_settings.get("ivasms_services", {}).get(srv, {}): del bot_settings["ivasms_services"][srv][cnt]
         save_db()
-        handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": f"ivs_srv_{srv}", "id": call["id"]})
+        handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": f"ivs_srv_{srv}", "id": "internal"})
 
     # ═══════════════════════════════════════════════════
     # MK NETWORK API v3 — (mknetwork-key header, /whoami, /getnum/number, /check/status, /access_list, /radar)
@@ -13425,6 +13641,9 @@ def voltx_sms_listener():
     while True:
         try:
             voltx_keys = bot_settings.get("voltx_keys", [])
+            if not voltx_keys:
+                time.sleep(5)
+                continue
             for api_key in voltx_keys:
                 try:
                     headers  = {"mauthapi": api_key}
@@ -13577,6 +13796,9 @@ def stex_sms_listener():
     while True:
         try:
             stex_keys = bot_settings.get("stex_keys", [])
+            if not stex_keys:
+                time.sleep(5)
+                continue
             for api_key in stex_keys:
                 try:
                     headers  = {"mauthapi": api_key}
@@ -15122,7 +15344,8 @@ def _start_health_server():
 
         class _HealthHandler(BaseHTTPRequestHandler):
             def do_GET(self):
-                body = b'{"ok":true}'
+                fb_state = "connected" if (_firebase_sync and _firebase_sync.enabled) else "disabled"
+                body = json.dumps({"ok": True, "firebase": fb_state}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -15171,6 +15394,27 @@ def main():
     )
     bot_settings.setdefault("custom_messages", {}).setdefault("start", {})["text"] = NEW_START_TEXT
     save_db()
+
+    if _firebase_sync is not None:
+        _firebase_sync.bind(
+            DB_PATH,
+            db_lock,
+            context_provider=lambda: {
+                "bot_settings": bot_settings,
+                "number_batches": number_batches,
+                "today_stats": today_stats,
+                "bot_username": BOT_USERNAME,
+                "owner_id": OWNER_ID,
+            },
+        )
+        if _firebase_sync.enabled:
+            _firebase_sync.start_background_sync()
+        else:
+            print(
+                "ℹ️ [Firebase] Cloud sync inactive (set FIREBASE_SERVICE_ACCOUNT_B64 or "
+                "FIREBASE_SERVICE_ACCOUNT_JSON in Render Environment to enable).",
+                flush=True,
+            )
     
     threading.Thread(target=panel_monitor_thread, daemon=True).start()
     threading.Thread(target=low_stock_monitor_thread, daemon=True, name="low-stock-monitor").start()
@@ -15220,6 +15464,12 @@ def main():
         except Exception as exc:
             print(f"[callback-worker] unhandled error: {exc}", flush=True)
             traceback.print_exc()
+            try:
+                cid = callback.get("id")
+                if cid and cid != "internal":
+                    answer_callback(cid, "⚠️ Error, please try again.", show_alert=True)
+            except Exception:
+                pass
 
     def _dispatch_worker():
         """Pulls updates from queue and submits to the right executor."""

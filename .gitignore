@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+data/
+numbers/
+*.db
+*.db-wal
+*.db-shm
+*.backup
+*firebase-adminsdk*.json
+firebase-service-account.json
+.env

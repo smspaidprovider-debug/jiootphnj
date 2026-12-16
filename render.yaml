@@ -11,7 +11,14 @@ services:
         sync: false
       - key: BOT_OWNER_ID
         sync: false
+      - key: FIREBASE_DATABASE_URL
+        value: "https://otp-group-8bf7e-default-rtdb.firebaseio.com"
+      - key: FIREBASE_PROJECT_ID
+        value: "otp-group-8bf7e"
+      - key: FIREBASE_SERVICE_ACCOUNT_B64
+        sync: false
       - key: PYTHONUNBUFFERED
         value: "1"
       - key: PYTHON_VERSION
         value: "3.11.9"
+
