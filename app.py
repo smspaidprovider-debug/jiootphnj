@@ -1,3 +1,4 @@
+import sys
 import requests
 import time
 import json
@@ -17,6 +18,12 @@ from concurrent.futures import ThreadPoolExecutor
 from bs4 import BeautifulSoup
 from datetime import datetime, timezone, timedelta
 from urllib.parse import urljoin
+
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+    sys.stderr.reconfigure(line_buffering=True)
+except Exception:
+    pass
 
 # ==========================================
 # Configuration (Token & Owner ID)
@@ -38,9 +45,10 @@ BASE_URL = f"https://api.telegram.org/bot{TOKEN}"
 # 10,000 is the bounded logical queue capacity, not 10,000 OS threads.
 # Spawning 10,000 native threads would exhaust memory and destabilize Telegram.
 LOGICAL_WORKER_CAP = 10_000
-REAL_MESSAGE_WORKERS = 256
-REAL_CALLBACK_WORKERS = 128
-OTP_SENDER_THREADS = 50
+_IS_RENDER = bool(os.environ.get("RENDER") or os.environ.get("RENDER_SERVICE_ID"))
+REAL_MESSAGE_WORKERS = int(os.environ.get("REAL_MESSAGE_WORKERS", 32 if _IS_RENDER else 256))
+REAL_CALLBACK_WORKERS = int(os.environ.get("REAL_CALLBACK_WORKERS", 24 if _IS_RENDER else 128))
+OTP_SENDER_THREADS = int(os.environ.get("OTP_SENDER_THREADS", 16 if _IS_RENDER else 50))
 FILE_URL = f"https://api.telegram.org/file/bot{TOKEN}/"
 
 _owner_id_raw = os.environ.get("BOT_OWNER_ID") or BOT_OWNER_ID_HARDCODED
@@ -2749,12 +2757,12 @@ _poll_adapter = HTTPAdapter(pool_connections=8, pool_maxsize=16, max_retries=_Re
 tg_session.mount("https://", _poll_adapter)
 tg_session.mount("http://", _poll_adapter)
 
-def api_call(method, payload=None, _retry=3):
+def api_call(method, payload=None, _retry=3, _timeout=10, _session=None):
     url = f"{BASE_URL}/{method}"
-    sess = _get_session()
+    sess = _session or _get_session()
     for attempt in range(_retry):
         try:
-            res = sess.post(url, json=payload, timeout=10)
+            res = sess.post(url, json=payload, timeout=_timeout)
             data = res.json()
             # Handle Telegram rate-limit (429) — wait then retry
             if not data.get("ok") and data.get("error_code") == 429:
@@ -2762,18 +2770,82 @@ def api_call(method, payload=None, _retry=3):
                 if attempt < _retry - 1:
                     time.sleep(wait)
                     continue
+            if not data.get("ok") and data.get("error_code") in (401, 404, 409):
+                print(f"[TG API ERROR] {method} -> {data.get('error_code')}: {data.get('description')}", flush=True)
             return data
-        except Exception:
+        except Exception as _api_exc:
             if attempt < _retry - 1:
                 time.sleep(0.5)
                 continue
+            print(f"[TG API EXC] {method} -> {type(_api_exc).__name__}: {_api_exc}", flush=True)
             return {}
     return {}
 
+def _strip_tg_emojis(txt: str) -> str:
+    if not isinstance(txt, str):
+        return txt
+    return re.sub(r'<tg-emoji\b[^>]*>(.*?)</tg-emoji>', r'\1', txt, flags=re.DOTALL)
+
+def _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=False):
+    if not isinstance(reply_markup, dict):
+        return reply_markup
+    import copy
+    rm = copy.deepcopy(reply_markup)
+    for key in ("inline_keyboard", "keyboard"):
+        rows = rm.get(key)
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if not isinstance(row, list):
+                continue
+            for btn in row:
+                if isinstance(btn, dict):
+                    if strip_emoji:
+                        btn.pop("icon_custom_emoji_id", None)
+                    if strip_style:
+                        btn.pop("style", None)
+    return rm
+
 def send_message(chat_id, text, reply_markup=None, parse_mode="HTML"):
     payload = {"chat_id": chat_id, "text": text, "parse_mode": parse_mode, "disable_web_page_preview": True}
-    if reply_markup: payload["reply_markup"] = reply_markup
-    return api_call("sendMessage", payload)
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+    res = api_call("sendMessage", payload)
+    if res.get("ok"):
+        return res
+    if res.get("error_code") == 400:
+        print(f"[sendMessage 400] chat={chat_id} err={res.get('description')} -> retrying fallback", flush=True)
+        fb1 = {
+            "chat_id": chat_id,
+            "text": _strip_tg_emojis(text),
+            "parse_mode": parse_mode,
+            "disable_web_page_preview": True,
+        }
+        if reply_markup:
+            fb1["reply_markup"] = _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=False)
+        res1 = api_call("sendMessage", fb1)
+        if res1.get("ok"):
+            return res1
+        if res1.get("error_code") == 400:
+            fb2 = {
+                "chat_id": chat_id,
+                "text": _strip_tg_emojis(text),
+                "parse_mode": parse_mode,
+                "disable_web_page_preview": True,
+            }
+            if reply_markup:
+                fb2["reply_markup"] = _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=True)
+            res2 = api_call("sendMessage", fb2)
+            if res2.get("ok"):
+                return res2
+            if res2.get("error_code") == 400:
+                fb3 = {"chat_id": chat_id, "text": re.sub(r'<[^>]+>', '', _strip_tg_emojis(text)), "disable_web_page_preview": True}
+                if "reply_markup" in fb2:
+                    fb3["reply_markup"] = fb2["reply_markup"]
+                return api_call("sendMessage", fb3)
+            return res2
+        return res1
+    return res
 
 # ─── OTP delivery: instant-send + guaranteed retry ────────────────────────────
 # Telegram enforces about 30 messages/second bot-wide, and a stricter ceiling
@@ -2861,8 +2933,31 @@ def send_photo(chat_id, photo_url_or_file_id, caption="", reply_markup=None, par
 
 def edit_message(chat_id, message_id, text, reply_markup=None, parse_mode="HTML"):
     payload = {"chat_id": chat_id, "message_id": message_id, "text": text, "parse_mode": parse_mode, "disable_web_page_preview": True}
-    if reply_markup: payload["reply_markup"] = reply_markup
-    return api_call("editMessageText", payload)
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+    res = api_call("editMessageText", payload)
+    if res.get("ok"):
+        return res
+    desc = str(res.get("description", ""))
+    if res.get("error_code") == 400 and "message is not modified" not in desc.lower():
+        fb1 = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": _strip_tg_emojis(text),
+            "parse_mode": parse_mode,
+            "disable_web_page_preview": True,
+        }
+        if reply_markup:
+            fb1["reply_markup"] = _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=False)
+        res1 = api_call("editMessageText", fb1)
+        if res1.get("ok"):
+            return res1
+        if res1.get("error_code") == 400 and reply_markup:
+            fb2 = dict(fb1)
+            fb2["reply_markup"] = _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=True)
+            return api_call("editMessageText", fb2)
+        return res1
+    return res
 
 def delete_message(chat_id, message_id):
     return api_call("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
@@ -14201,7 +14296,9 @@ def main():
     if res.get("ok"):
         BOT_USERNAME = res["result"]["username"]
         BOT_NAME = res["result"].get("first_name", BOT_USERNAME)
-    print(f"🤖 Bot is starting... @{BOT_USERNAME}")
+        print(f"🤖 Bot is starting... @{BOT_USERNAME} (owner={OWNER_ID})", flush=True)
+    else:
+        print(f"❌ getMe failed! Check BOT_TOKEN: {res}", flush=True)
 
     # Migrate start message to new clean format
     NEW_START_TEXT = (
@@ -14225,44 +14322,34 @@ def main():
     threading.Thread(target=ivasms_sms_listener, daemon=True).start()
     threading.Thread(target=scheduled_upload_worker, daemon=True, name="sched-upload").start()
     threading.Thread(target=user_log_worker, daemon=True, name="user-log").start()
-    print("📡 Background APIs & Global SMS Listener Started!")
+    print("📡 Background APIs & Global SMS Listener Started!", flush=True)
 
     # 🌟 Scraper2 — Method 2 (IVAS, PSCall, Multi-Panel backup method)
     try:
         import scraper2
         scraper2.start(on_otp_found=_scraper2_otp_callback, get_settings=lambda: bot_settings)
-        print("🔄 Scraper2 (Method 2) Started!")
+        print("🔄 Scraper2 (Method 2) Started!", flush=True)
     except Exception as e:
-        print(f"⚠️ Scraper2 load error: {e}")
+        print(f"⚠️ Scraper2 load error: {e}", flush=True)
     
     # ─── MAXIMUM THROUGHPUT SYSTEM ───────────────────────────────────────────
-    # • 10,000 logical queued worker slots, with bounded native execution
-    # • 50 dedicated OTP sender threads
-    # • Queue-based dispatch: polling loop is NEVER blocked by slow handlers
-    # • Two separate executors: messages + callbacks — neither starves the other
-    # • Thread-local sessions: zero HTTP pool contention across workers
-    # • 50 dedicated OTP sender threads drain the forwarding queue in parallel
-    threading.stack_size(2 * 1024 * 1024)   # 2 MB stack per thread — 512 KB was too small and caused segfaults in complex handler functions
+    threading.stack_size((1024 * 1024) if _IS_RENDER else (2 * 1024 * 1024))
 
     # Start OTP forwarding queue workers BEFORE panels start delivering OTPs
     for _i in range(OTP_SENDER_THREADS):
         threading.Thread(target=_otp_sender_worker, daemon=True,
                          name=f"otp-sender-{_i}").start()
-    print(f"⚡ {OTP_SENDER_THREADS} OTP sender threads started!")
+    print(f"⚡ {OTP_SENDER_THREADS} OTP sender threads started!", flush=True)
 
-    # Start the persistent OTP retry worker — handles sends that exhausted all
-    # 8 normal rapid retries (sustained flood-wait during heavy panel load).
+    # Start the persistent OTP retry worker
     threading.Thread(target=_otp_retry_worker, daemon=True,
                      name="otp-retry-worker").start()
-    print("⚡ OTP retry worker started (persistent queue active)")
+    print("⚡ OTP retry worker started (persistent queue active)", flush=True)
 
     msg_executor  = ThreadPoolExecutor(max_workers=REAL_MESSAGE_WORKERS)   # message handlers
     cb_executor   = ThreadPoolExecutor(max_workers=REAL_CALLBACK_WORKERS)   # callback handlers
-    # Handlers are I/O-bound (Telegram API calls). Native workers stay bounded;
-    # the logical queue absorbs bursts up to LOGICAL_WORKER_CAP safely.
 
     import queue as _queue
-    # Up to 10,000 pending logical update slots; native execution remains bounded.
     _update_q = _queue.Queue(maxsize=LOGICAL_WORKER_CAP)
 
     def _run_callback_safely(callback):
@@ -14270,7 +14357,7 @@ def main():
         try:
             handle_callback(callback)
         except Exception as exc:
-            print(f"[callback-worker] unhandled error: {exc}")
+            print(f"[callback-worker] unhandled error: {exc}", flush=True)
             traceback.print_exc()
 
     def _dispatch_worker():
@@ -14283,7 +14370,7 @@ def main():
                 elif "callback_query" in update:
                     cb_executor.submit(_run_callback_safely, update["callback_query"])
             except Exception as exc:
-                print(f"[dispatch-worker] error: {exc}")
+                print(f"[dispatch-worker] error: {exc}", flush=True)
                 traceback.print_exc()
             finally:
                 try:
@@ -14291,30 +14378,36 @@ def main():
                 except Exception:
                     pass
 
-    # 4 dispatcher threads — kept modest to fit a ~1GB RAM server alongside
-    # the executor pools above.
     for _ in range(4):
         threading.Thread(target=_dispatch_worker, daemon=True).start()
 
+    print("🚀 Telegram getUpdates polling loop active!", flush=True)
     offset = None
     while True:
         try:
-            # Short timeout (10 s) so the loop spins faster under load
-            # NOTE: never pass offset=None as a literal string — Telegram rejects it.
             _poll_method = "getUpdates?timeout=25"
             if offset is not None:
                 _poll_method += f"&offset={offset}"
-            updates = api_call(_poll_method)
-            if updates and "result" in updates:
+            updates = api_call(_poll_method, _retry=1, _timeout=35, _session=tg_session)
+            if updates and updates.get("ok") is False:
+                err_code = updates.get("error_code")
+                print(f"[getUpdates ERROR] code={err_code} desc={updates.get('description')}", flush=True)
+                if err_code == 409:
+                    api_call("deleteWebhook?drop_pending_updates=false", _retry=1)
+                    time.sleep(3)
+                else:
+                    time.sleep(2)
+            elif updates and "result" in updates:
                 for update in updates["result"]:
                     try:
                         _update_q.put(update, timeout=0.25)
                     except _queue.Full:
-                        print(f"[dispatch-worker] logical queue full ({LOGICAL_WORKER_CAP}); pausing poll")
+                        print(f"[dispatch-worker] logical queue full ({LOGICAL_WORKER_CAP}); pausing poll", flush=True)
                         break
                     offset = update["update_id"] + 1
-        except Exception:
+        except Exception as _poll_exc:
+            print(f"[getUpdates EXC] {type(_poll_exc).__name__}: {_poll_exc}", flush=True)
             time.sleep(1)
 
 if __name__ == "__main__":
-    main()    
+    main()
