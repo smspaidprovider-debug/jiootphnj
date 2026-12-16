@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: numberbot-otp
+    runtime: python
+    plan: free
+    buildCommand: pip install --upgrade pip && pip install -r requirements.txt
+    startCommand: python app.py
+    healthCheckPath: /health
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: BOT_OWNER_ID
+        sync: false
+      - key: PYTHONUNBUFFERED
+        value: "1"
