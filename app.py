@@ -33,11 +33,44 @@ except Exception:
 BOT_TOKEN_HARDCODED = ""  # Leave empty. Set the BOT_TOKEN environment variable instead.
 BOT_OWNER_ID_HARDCODED = ""  # Leave empty. Set the BOT_OWNER_ID environment variable instead.
 
-TOKEN = os.environ.get("BOT_TOKEN") or BOT_TOKEN_HARDCODED
+def _sanitize_bot_token(raw: str) -> str:
+    t = re.sub(r"[\u200b-\u200f\ufeff\r\n\t]", "", str(raw or "")).strip()
+    if len(t) >= 2 and t[0] == t[-1] and t[0] in ("'", '"', "`"):
+        t = t[1:-1].strip()
+    if t.upper().startswith("BOT_TOKEN="):
+        t = t.split("=", 1)[1].strip().strip("'\"`")
+    if "api.telegram.org/bot" in t:
+        t = t.split("api.telegram.org/bot", 1)[1].split("/", 1)[0].strip()
+    if t.lower().startswith("bot") and re.match(r"^bot\d+:", t, re.I):
+        t = t[3:]
+    t = t.strip().rstrip("/")
+    return t
+
+
+def _sanitize_owner_id(raw: str) -> str:
+    v = re.sub(r"[\u200b-\u200f\ufeff\r\n\t]", "", str(raw or "")).strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"', "`"):
+        v = v[1:-1].strip()
+    if v.upper().startswith("BOT_OWNER_ID="):
+        v = v.split("=", 1)[1].strip().strip("'\"`")
+    return v
+
+
+TOKEN = _sanitize_bot_token(os.environ.get("BOT_TOKEN") or BOT_TOKEN_HARDCODED)
 if not TOKEN or TOKEN == "PUT_YOUR_BOT_TOKEN_HERE":
     raise RuntimeError(
         "Bot token is not set. Either edit BOT_TOKEN_HARDCODED near the top of "
-        "bot.py, or set the BOT_TOKEN environment variable, before starting the bot."
+        "app.py, or set the BOT_TOKEN environment variable, before starting the bot."
+    )
+_TOKEN_FORMAT_OK = bool(re.match(r"^\d{5,}:[A-Za-z0-9_-]{20,}$", TOKEN))
+if not _TOKEN_FORMAT_OK:
+    _tok_prefix = TOKEN[:4] if len(TOKEN) >= 4 else TOKEN
+    print(
+        f"⚠️ [CONFIG WARNING] BOT_TOKEN format looks invalid! "
+        f"(len={len(TOKEN)}, has_colon={':' in TOKEN}, prefix={_tok_prefix!r}). "
+        f"Expected format from @BotFather: 1234567890:ABCdef... "
+        f"Check Render -> Environment -> BOT_TOKEN (make sure it is NOT swapped with BOT_OWNER_ID).",
+        flush=True,
     )
 BASE_URL = f"https://api.telegram.org/bot{TOKEN}"
 
@@ -51,11 +84,11 @@ REAL_CALLBACK_WORKERS = int(os.environ.get("REAL_CALLBACK_WORKERS", 24 if _IS_RE
 OTP_SENDER_THREADS = int(os.environ.get("OTP_SENDER_THREADS", 16 if _IS_RENDER else 50))
 FILE_URL = f"https://api.telegram.org/file/bot{TOKEN}/"
 
-_owner_id_raw = os.environ.get("BOT_OWNER_ID") or BOT_OWNER_ID_HARDCODED
+_owner_id_raw = _sanitize_owner_id(os.environ.get("BOT_OWNER_ID") or BOT_OWNER_ID_HARDCODED)
 if not _owner_id_raw or _owner_id_raw == "PUT_YOUR_TELEGRAM_USER_ID_HERE":
     raise RuntimeError(
         "Owner/admin ID is not set. Either edit BOT_OWNER_ID_HARDCODED near the "
-        "top of bot.py, or set the BOT_OWNER_ID environment variable, to your "
+        "top of app.py, or set the BOT_OWNER_ID environment variable, to your "
         "Telegram numeric user ID before starting the bot."
     )
 try:
@@ -1956,11 +1989,13 @@ def _execute_bulk_generation(chat_id: int, service: str, country: str, qty: int,
         f"💰 <b>Rate:</b> {rate_spaced} / OTP\n"
         f"🕒 <b>Active Window:</b> {active_min} Minutes"
     )
+    otp_url = str(bot_settings.get("otp_link") or "").strip()
     kb = [
         [{"text": "📂 DOWNLOAD OTP", "callback_data": f"bulk_dl_{bulk_id}", "style": "success"}],
-        [{"text": "🔗 OTP GROUP", "url": bot_settings["otp_link"], "style": "primary"}],
-        [{"text": "❌ CLOSE", "callback_data": "close_msg", "style": "danger"}],
     ]
+    if otp_url.startswith(("http://", "https://", "tg://")):
+        kb.append([{"text": "🔗 OTP GROUP", "url": otp_url, "style": "primary"}])
+    kb.append([{"text": "❌ CLOSE", "callback_data": "close_msg", "style": "danger"}])
     send_message(chat_id, summary_txt, reply_markup={"inline_keyboard": kb})
     return True
 
@@ -2795,15 +2830,25 @@ def _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=False):
         rows = rm.get(key)
         if not isinstance(rows, list):
             continue
+        cleaned_rows = []
         for row in rows:
             if not isinstance(row, list):
                 continue
+            cleaned_row = []
             for btn in row:
                 if isinstance(btn, dict):
                     if strip_emoji:
                         btn.pop("icon_custom_emoji_id", None)
                     if strip_style:
                         btn.pop("style", None)
+                    if "url" in btn:
+                        u = str(btn.get("url") or "").strip()
+                        if not u.startswith(("http://", "https://", "tg://")):
+                            continue
+                    cleaned_row.append(btn)
+            if cleaned_row:
+                cleaned_rows.append(cleaned_row)
+        rm[key] = cleaned_rows
     return rm
 
 def send_message(chat_id, text, reply_markup=None, parse_mode="HTML"):
@@ -2963,7 +3008,10 @@ def delete_message(chat_id, message_id):
     return api_call("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
 
 def answer_callback(callback_id, text="", show_alert=False):
-    api_call("answerCallbackQuery", {"callback_query_id": callback_id, "text": text, "show_alert": show_alert})
+    _tl.cb_answered = True
+    if not callback_id or callback_id == "internal":
+        return {}
+    return api_call("answerCallbackQuery", {"callback_query_id": callback_id, "text": text, "show_alert": show_alert})
 
 def _edit_or_send(chat_id, message_id, text, reply_markup=None, parse_mode="HTML"):
     """Edit an inline-menu message, falling back to a new message.
@@ -3000,10 +3048,18 @@ def _edit_or_send(chat_id, message_id, text, reply_markup=None, parse_mode="HTML
 
 def send_document(chat_id, filename, text_content):
     url = f"{BASE_URL}/sendDocument"
-    files = {'document': (filename, text_content)}
-    data = {'chat_id': chat_id}
-    try: requests.post(url, data=data, files=files)
-    except: pass
+    raw_bytes = text_content.encode("utf-8") if isinstance(text_content, str) else text_content
+    files = {"document": (filename, io.BytesIO(raw_bytes), "text/plain")}
+    data = {"chat_id": chat_id}
+    try:
+        res = _get_session().post(url, data=data, files=files, timeout=30)
+        body = res.json()
+        if not body.get("ok"):
+            print(f"[sendDocument ERROR] chat={chat_id} file={filename} -> {body.get('error_code')}: {body.get('description')}", flush=True)
+        return body
+    except Exception as _doc_exc:
+        print(f"[sendDocument EXC] chat={chat_id} file={filename} -> {type(_doc_exc).__name__}: {_doc_exc}", flush=True)
+        return {}
 
 all_known_users = set()
 
@@ -8752,7 +8808,7 @@ def _handle_message_inner(msg):
                 # convert to the internal USDT base unit used for balances.
                 _typed = float(text.strip())
                 bal = temp_data[chat_id]["balance"]
-                min_w = bot_settings['min_withdraw']
+                min_w = temp_data[chat_id].get("min_w", bot_settings['min_withdraw'])
                 _rate = _bdt_rate()
                 amount = parse_currency_input(_typed)
                 # Balance is shown rounded to 2 decimals; typing the shown full
@@ -9533,10 +9589,20 @@ def _handle_withdrawal_history_callback(call):
 
 
 def handle_callback(call):
+    _tl.cb_answered = False
+    try:
+        _handle_callback_inner(call)
+    finally:
+        if not getattr(_tl, "cb_answered", False):
+            cid = call.get("id")
+            if cid and cid != "internal":
+                try:
+                    answer_callback(cid)
+                except Exception:
+                    pass
+
+def _handle_callback_inner(call):
     global total_assigned_stats, voltx_assigned_numbers, stex_assigned_numbers, ivasms_assigned_numbers
-    # Answer immediately — stops Telegram's loading spinner at once.
-    try: threading.Thread(target=answer_callback, args=(call["id"],), daemon=True).start()
-    except: pass
 
     chat_id = call["message"]["chat"]["id"]
     chat_type = call["message"]["chat"].get("type", "private")
@@ -9547,7 +9613,7 @@ def handle_callback(call):
     if _from:
         register_user_local(chat_id, username=_from.get("username"), first_name=_from.get("first_name"))
 
-    if _is_duplicate_callback(chat_id, data, msg_id):
+    if call.get("id") != "internal" and _is_duplicate_callback(chat_id, data, msg_id):
         return
 
     # Withdrawal history has its own fail-safe path.  Route it after the
@@ -9799,7 +9865,8 @@ def handle_callback(call):
     elif data == "cancel_2fa":
         if chat_id in user_states: del user_states[chat_id]
         if chat_id in temp_data: del temp_data[chat_id]
-        handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": "refresh_all_2fa", "id": call["id"], "from": call.get("from", {"id": chat_id})})
+        answer_callback(call["id"])
+        handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": "refresh_all_2fa", "id": "internal", "from": call.get("from", {"id": chat_id})})
 
     elif data == "gen_2fa":
         user_states[chat_id] = "wait_for_2fa_key"
@@ -9848,7 +9915,8 @@ def handle_callback(call):
                 _c2.close()
         except Exception:
             pass
-        handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": "refresh_all_2fa", "id": call["id"], "from": call.get("from", {"id": chat_id})})
+        answer_callback(call["id"], "Deleted!")
+        handle_callback({"message": {"chat": {"id": chat_id}, "message_id": msg_id}, "data": "refresh_all_2fa", "id": "internal", "from": call.get("from", {"id": chat_id})})
 
     elif data.startswith("ref_2fa_"):
         secret = data.replace("ref_2fa_", "")
@@ -10331,12 +10399,20 @@ def handle_callback(call):
         method = data.replace("sel_wm_", "")
         bal = get_user(chat_id).get('balance', 0.0)
         min_w = bot_settings['min_withdraw']
-        
+        for _m in bot_settings.get("w_methods", []):
+            _ms = str(_m).strip()
+            if ":" in _ms and _ms.split(":", 1)[0].strip().lower() == method.lower():
+                try:
+                    min_w = parse_currency_input(_ms.split(":", 1)[1].strip())
+                except Exception:
+                    pass
+                break
+
         if bal < min_w:
             answer_callback(call["id"], f"❌ Minimum withdrawal: {format_currency(min_w)}\n💰 Balance: {format_currency(bal)}", show_alert=True)
             return
-            
-        temp_data[chat_id] = {"method": method, "balance": bal, "msg_id": msg_id}
+
+        temp_data[chat_id] = {"method": method, "balance": bal, "min_w": min_w, "msg_id": msg_id}
         user_states[chat_id] = "wait_for_withdraw_amount"
         edit_message(chat_id, msg_id, render_body_text(f"{PEM['ok']} Method: {method}\n💰 Available Balance: {format_currency(bal)}\n\n📝 Enter the amount you want to withdraw (Min: {format_currency(min_w)}):"), reply_markup=get_cancel_kb())
         answer_callback(call["id"])
@@ -14289,16 +14365,22 @@ def main():
     global BOT_USERNAME, BOT_NAME
     _start_health_server()
     try:
-        api_call("deleteWebhook?drop_pending_updates=false")
+        api_call("deleteWebhook", {"drop_pending_updates": False}, _retry=1)
     except Exception:
         pass
-    res = api_call("getMe")
+    res = api_call("getMe", _retry=2)
     if res.get("ok"):
         BOT_USERNAME = res["result"]["username"]
         BOT_NAME = res["result"].get("first_name", BOT_USERNAME)
         print(f"🤖 Bot is starting... @{BOT_USERNAME} (owner={OWNER_ID})", flush=True)
     else:
-        print(f"❌ getMe failed! Check BOT_TOKEN: {res}", flush=True)
+        _tok_prefix = TOKEN[:4] if len(TOKEN) >= 4 else TOKEN
+        print(
+            f"❌ getMe failed! Telegram returned: {res} | "
+            f"Token check: len={len(TOKEN)}, has_colon={':' in TOKEN}, prefix={_tok_prefix!r}. "
+            f"Update Render -> Environment -> BOT_TOKEN with the exact token from @BotFather.",
+            flush=True,
+        )
 
     # Migrate start message to new clean format
     NEW_START_TEXT = (
@@ -14385,16 +14467,23 @@ def main():
     offset = None
     while True:
         try:
-            _poll_method = "getUpdates?timeout=25"
+            _poll_payload = {"timeout": 25}
             if offset is not None:
-                _poll_method += f"&offset={offset}"
-            updates = api_call(_poll_method, _retry=1, _timeout=35, _session=tg_session)
+                _poll_payload["offset"] = offset
+            updates = api_call("getUpdates", payload=_poll_payload, _retry=1, _timeout=35, _session=tg_session)
             if updates and updates.get("ok") is False:
                 err_code = updates.get("error_code")
                 print(f"[getUpdates ERROR] code={err_code} desc={updates.get('description')}", flush=True)
                 if err_code == 409:
-                    api_call("deleteWebhook?drop_pending_updates=false", _retry=1)
+                    api_call("deleteWebhook", {"drop_pending_updates": False}, _retry=1)
                     time.sleep(3)
+                elif err_code in (401, 404):
+                    print(
+                        "❌ Invalid BOT_TOKEN in Render Environment! Open Render -> Environment -> "
+                        "BOT_TOKEN and paste ONLY the exact token (digits:secret) with no extra words/spaces, then Save Changes.",
+                        flush=True,
+                    )
+                    time.sleep(10)
                 else:
                     time.sleep(2)
             elif updates and "result" in updates:
