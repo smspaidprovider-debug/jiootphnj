@@ -5278,9 +5278,17 @@ def _enrich_and_forward_otp(item, panel_name, _recv_ts):
 
 
 # ─── Nexor-IPRN per-number API helper (/api/sms/message + /api/sms/numbers) ──
-_nexor_alloc_cache = {}   # {(base_url, token): {"ts": float, "nums": set, "total": int, "samples": list, "ranges": dict}}
+# Nexor-IPRN enforces strict per-key rate limits:
+#   • GET /api/sms/numbers : 30 req/min  (we cache 120 s = 0.5 req/min)
+#   • GET /api/sms/message : 60 req/min  (we enforce <= 50 req/60s sliding window)
+# Polling 40-50 numbers every 2 s immediately tripped HTTP 429 lockouts and
+# starved newly assigned user numbers behind hours-old stale sessions.
+_nexor_alloc_cache = {}   # {(base_url, token): {"ts": float, "nums": set, "suffix_map": dict, "total": int, "samples": list, "ranges": dict}}
 _nexor_backoff_until = {} # {token: unix_ts}
+_nexor_req_times = {}     # {token: [unix_ts, ...]} sliding 60 s window
+_nexor_rr_state = {}      # {token: {"hot": int, "warm": int, "cold": int, "last_log": float, "last_rem": str}}
 _nexor_lock = threading.Lock()
+_NEXOR_MAX_REQ_PER_MIN = 50
 
 
 def _is_nexor_iprn_panel(p: dict) -> bool:
@@ -5313,16 +5321,36 @@ def _nexor_iprn_config(p: dict):
     return base_origin, token, cfg_num
 
 
+def _nexor_canonical_num(raw_num: str, alloc_nums: set, suffix_map: dict):
+    """Match a user/bulk number against Nexor's allocated set (handles +, 00, spaces)."""
+    nc = re.sub(r'\D', '', str(raw_num or ""))
+    if nc.startswith("00") and len(nc) > 8:
+        nc = nc[2:]
+    if not nc:
+        return None
+    if not alloc_nums:
+        return nc
+    if nc in alloc_nums:
+        return nc
+    if len(nc) >= 10 and nc[-10:] in suffix_map:
+        return suffix_map[nc[-10:]]
+    return None
+
+
 def _nexor_iprn_get_allocated_numbers(base_origin: str, token: str, force_refresh: bool = False):
-    """Fetch & cache GET /api/sms/numbers (30 req/min limit -> cache 5 min)."""
+    """Fetch & cache GET /api/sms/numbers (30 req/min limit -> cache 120 s)."""
     ck = (base_origin, token)
     now = time.time()
     if not force_refresh:
         with _nexor_lock:
             cached = _nexor_alloc_cache.get(ck)
-            if cached and (now - cached["ts"] < 300):
+            if cached and (now - cached["ts"] < 120):
                 return 200, cached["total"], cached["nums"], cached["samples"], cached["ranges"], ""
     if _nexor_backoff_until.get(token, 0) > now:
+        with _nexor_lock:
+            cached = _nexor_alloc_cache.get(ck)
+            if cached:
+                return 200, cached["total"], cached["nums"], cached["samples"], cached["ranges"], ""
         return 429, 0, set(), [], {}, '{"error":"Rate limited"}'
     headers = {
         "Authorization": f"Bearer {token}",
@@ -5333,12 +5361,16 @@ def _nexor_iprn_get_allocated_numbers(base_origin: str, token: str, force_refres
         res = _get_session().get(f"{base_origin}/api/sms/numbers", headers=headers, timeout=12)
         raw = res.text
         if res.status_code == 429:
-            ra = 10
+            ra = 15
             try:
-                ra = max(2, int(res.headers.get("Retry-After") or 10))
+                ra = max(5, min(65, int(res.headers.get("Retry-After") or 15)))
             except Exception:
-                ra = 10
+                ra = 15
             _nexor_backoff_until[token] = time.time() + ra
+            with _nexor_lock:
+                cached = _nexor_alloc_cache.get(ck)
+                if cached:
+                    return 200, cached["total"], cached["nums"], cached["samples"], cached["ranges"], ""
             return 429, 0, set(), [], {}, raw
         if res.status_code != 200:
             return res.status_code, 0, set(), [], {}, raw
@@ -5346,6 +5378,7 @@ def _nexor_iprn_get_allocated_numbers(base_origin: str, token: str, force_refres
         data_list = body.get("data") or []
         total = int(body.get("total") or len(data_list))
         nums_set = set()
+        suffix_map = {}
         samples = []
         ranges = {}
         for row in data_list:
@@ -5355,6 +5388,8 @@ def _nexor_iprn_get_allocated_numbers(base_origin: str, token: str, force_refres
             rng = str(row.get("range") or "").strip()
             if n_clean:
                 nums_set.add(n_clean)
+                if len(n_clean) >= 10:
+                    suffix_map[n_clean[-10:]] = n_clean
                 if len(samples) < 5:
                     samples.append(n_clean)
             if rng:
@@ -5363,6 +5398,7 @@ def _nexor_iprn_get_allocated_numbers(base_origin: str, token: str, force_refres
             _nexor_alloc_cache[ck] = {
                 "ts": time.time(),
                 "nums": nums_set,
+                "suffix_map": suffix_map,
                 "total": total,
                 "samples": samples,
                 "ranges": ranges,
@@ -5373,7 +5409,7 @@ def _nexor_iprn_get_allocated_numbers(base_origin: str, token: str, force_refres
 
 
 def _nexor_iprn_fetch_sms_for_number(base_origin: str, token: str, number: str):
-    """Call GET /api/sms/message?number=<digits> with Bearer auth."""
+    """Call GET /api/sms/message?number=<digits> with Bearer auth + rate-limit header awareness."""
     num_clean = re.sub(r'\D', '', str(number or ""))
     if not num_clean:
         return 0, None, ""
@@ -5386,25 +5422,57 @@ def _nexor_iprn_fetch_sms_for_number(base_origin: str, token: str, number: str):
         "User-Agent": "Mozilla/5.0",
     }
     try:
+        with _nexor_lock:
+            ts_list = [t for t in _nexor_req_times.get(token, []) if now - t < 60.0]
+            ts_list.append(now)
+            _nexor_req_times[token] = ts_list
+
         res = _get_session().get(
             f"{base_origin}/api/sms/message",
             headers=headers,
             params={"number": num_clean},
-            timeout=7,
+            timeout=8,
         )
         raw = res.text
-        if res.status_code == 429:
-            ra = 5
+
+        # Track Nexor's X-RateLimit-Remaining header so we slow down BEFORE hitting 429
+        rem_hdr = res.headers.get("X-RateLimit-Remaining")
+        if rem_hdr is not None:
+            with _nexor_lock:
+                st_rec = _nexor_rr_state.setdefault(token, {"hot": 0, "warm": 0, "cold": 0, "last_log": 0.0, "last_rem": "?"})
+                st_rec["last_rem"] = str(rem_hdr)
             try:
-                ra = max(2, int(res.headers.get("Retry-After") or 5))
+                if int(rem_hdr) <= 4:
+                    _nexor_backoff_until[token] = max(_nexor_backoff_until.get(token, 0), time.time() + 8)
             except Exception:
-                ra = 5
+                pass
+
+        if res.status_code == 429:
+            ra = 15
+            try:
+                ra = max(5, min(65, int(res.headers.get("Retry-After") or 15)))
+            except Exception:
+                ra = 15
             _nexor_backoff_until[token] = time.time() + ra
+            print(f"[Nexor-IPRN] HTTP 429 rate-limited on {num_clean} — pausing {ra}s", flush=True)
             return 429, None, raw
         if res.status_code != 200:
             return res.status_code, None, raw
+
         body = res.json() if raw else {}
-        msg_text = str(body.get("msg") or body.get("message") or "").strip()
+        if isinstance(body, list):
+            body = body[0] if body and isinstance(body[0], dict) else {}
+        elif isinstance(body, dict) and isinstance(body.get("data"), dict):
+            body = body["data"]
+        if not isinstance(body, dict) or body.get("error"):
+            return 200, None, raw
+
+        msg_text = ""
+        for mk in ("msg", "message", "text", "sms", "body", "content"):
+            mv = body.get(mk)
+            if mv is not None and str(mv).strip():
+                msg_text = str(mv).strip()
+                break
         if not msg_text:
             return 200, None, raw
         otp = extract_otp_code(msg_text)
@@ -5413,6 +5481,7 @@ def _nexor_iprn_fetch_sms_for_number(base_origin: str, token: str, number: str):
         ret_num = re.sub(r'\D', '', str(body.get("number") or num_clean)) or num_clean
         sender_cli = str(body.get("from") or body.get("sender") or body.get("cli") or "").strip() or (detect_service(msg_text) or "")
         recv_ts = _parse_row_timestamp(body)
+        print(f"[Nexor-IPRN] OTP received: num={ret_num} otp={otp} cli={sender_cli}", flush=True)
         return 200, {
             "number": ret_num,
             "message": msg_text,
@@ -5425,7 +5494,9 @@ def _nexor_iprn_fetch_sms_for_number(base_origin: str, token: str, number: str):
 
 
 def _poll_nexor_iprn_panel(p: dict):
-    """Poll Nexor-IPRN /api/sms/message in parallel for all active user & bulk numbers belonging to this account."""
+    """Rate-limit-safe, newest-first 3-tier priority round-robin poller for Nexor-IPRN.
+    Stays strictly under Nexor's 60 req/min limit (<= 50 req/60s) so it NEVER triggers
+    60-second HTTP 429 lockouts, and always prioritizes freshly assigned user numbers."""
     base_origin, token, cfg_num = _nexor_iprn_config(p)
     if not token:
         return []
@@ -5436,62 +5507,131 @@ def _poll_nexor_iprn_panel(p: dict):
     st_alloc, _total, alloc_nums, _samples, _ranges, _raw = _nexor_iprn_get_allocated_numbers(base_origin, token)
     if st_alloc == 401:
         return []
+    with _nexor_lock:
+        suffix_map = (_nexor_alloc_cache.get((base_origin, token)) or {}).get("suffix_map") or {}
 
-    # Gather all active numbers currently held by users (Get Number + Bulk Number)
-    active_nums = []
+    # Check sliding-window rate budget (max 50 req / 60 s -> ~2-4 req per 3 s cycle)
+    with _nexor_lock:
+        recent_reqs = [t for t in _nexor_req_times.get(token, []) if now - t < 60.0]
+        _nexor_req_times[token] = recent_reqs
+        avail_budget = max(0, _NEXOR_MAX_REQ_PER_MIN - len(recent_reqs))
+    if avail_budget <= 0:
+        return []
+
+    # Build 3 priority tiers sorted NEWEST-FIRST so newly assigned users ALWAYS get polled first:
+    #   HOT  : assigned/released in last 15 min (Nexor keeps messages for 10 min)
+    #   WARM : active sessions 15 min – 2 hours old + active bulk sessions
+    #   COLD : active sessions > 2 hours old (when num_expiry == 0)
+    hot_list, warm_list, cold_list = [], [], []
     seen = set()
+
+    def _add_to(bucket, raw_n):
+        canon = _nexor_canonical_num(raw_n, alloc_nums, suffix_map)
+        if canon and canon not in seen:
+            seen.add(canon)
+            bucket.append(canon)
+
+    # 1. User active sessions sorted NEWEST assigned_at first
+    sess_items = []
     for _uid, _sess in list(user_active_sessions.items()):
-        for n in (_sess.get("nums") or []):
-            nc = re.sub(r'\D', '', str(n))
-            if nc and nc not in seen:
-                if (not alloc_nums) or (nc in alloc_nums):
-                    seen.add(nc)
-                    active_nums.append(nc)
+        if isinstance(_sess, dict) and _sess.get("nums"):
+            sess_items.append((float(_sess.get("assigned_at") or 0.0), _sess.get("nums") or []))
+    sess_items.sort(key=lambda x: x[0], reverse=True)
+    for ts_a, nums in sess_items:
+        age = (now - ts_a) if ts_a > 0 else 999999.0
+        target_bucket = hot_list if age <= 900.0 else (warm_list if age <= 7200.0 else cold_list)
+        for n in nums:
+            _add_to(target_bucket, n)
+
+    # 2. Recently released numbers (last 10 min) — catches OTPs arriving right after Change Number
     try:
-        with bulk_sessions_lock:
-            _b_snap = list(bulk_sessions.values())
-        for bs in _b_snap:
-            if float(bs.get("expires_at") or 0) < now:
-                continue
-            for n in (bs.get("numbers") or []):
-                nc = re.sub(r'\D', '', str(n))
-                if nc and nc not in seen:
-                    if (not alloc_nums) or (nc in alloc_nums):
-                        seen.add(nc)
-                        active_nums.append(nc)
+        with _released_numbers_lock:
+            rel_snap = list(_released_numbers.items())
+        rel_recent = []
+        for rn, entries in rel_snap:
+            latest_rel = max((float(e.get("released_at") or 0.0) for e in entries), default=0.0)
+            if now - latest_rel <= 600.0:
+                rel_recent.append((latest_rel, rn))
+        rel_recent.sort(key=lambda x: x[0], reverse=True)
+        for _, rn in rel_recent:
+            _add_to(hot_list, rn)
     except Exception:
         pass
 
-    # Fallback / General polling: if no users have active sessions yet, or to ensure
-    # we catch all incoming SMS across the account, poll all allocated numbers (or samples)
-    if not active_nums and alloc_nums:
-        active_nums = list(alloc_nums)[:50]
-    elif not active_nums and cfg_num:
-        active_nums.append(cfg_num)
-    elif alloc_nums:
-        # Also include up to 20 allocated numbers alongside user numbers so background OTPs arrive
-        extra_alloc = [an for an in list(alloc_nums) if an not in active_nums][:20]
-        active_nums.extend(extra_alloc)
+    # 3. Active bulk sessions sorted NEWEST created_at first
+    try:
+        with bulk_sessions_lock:
+            _b_snap = [dict(bs) for bs in bulk_sessions.values() if float(bs.get("expires_at") or 0) >= now]
+        _b_snap.sort(key=lambda b: float(b.get("created_at") or 0.0), reverse=True)
+        for bs in _b_snap:
+            age_b = now - float(bs.get("created_at") or 0.0)
+            target_bucket = hot_list if age_b <= 900.0 else warm_list
+            for n in (bs.get("numbers") or []):
+                _add_to(target_bucket, n)
+    except Exception:
+        pass
 
-    if not active_nums:
+    # 4. If no active user/bulk sessions at all, poll configured test number (if valid) gently
+    if not hot_list and not warm_list and not cold_list and cfg_num:
+        canon_cfg = _nexor_canonical_num(cfg_num, alloc_nums, suffix_map)
+        if canon_cfg:
+            cold_list.append(canon_cfg)
+
+    if not hot_list and not warm_list and not cold_list:
         return []
 
-    # Cap per cycle to keep polling fast and avoid excessive requests
-    targets = active_nums[:50]
-    found = []
-    def _check_num(num):
-        st, item, _ = _nexor_iprn_fetch_sms_for_number(base_origin, token, num)
-        return item if st == 200 and item else None
+    # Pick a paced batch of at most 3 numbers per cycle using persistent round-robin cursors
+    # (3 req per ~3.5 s cycle = ~50 req/min max, smooth & zero 429 lockouts!)
+    max_this_cycle = min(3, avail_budget)
+    targets = []
+    with _nexor_lock:
+        rr = _nexor_rr_state.setdefault(token, {"hot": 0, "warm": 0, "cold": 0, "last_log": 0.0, "last_rem": "?"})
 
-    if len(targets) == 1:
-        it = _check_num(targets[0])
-        if it:
-            found.append(it)
-    else:
-        with ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
-            for it in pool.map(_check_num, targets):
-                if it:
-                    found.append(it)
+        def _take_rr(bucket, key, count):
+            picked = []
+            blen = len(bucket)
+            if blen == 0 or count <= 0:
+                return picked
+            start = rr[key] % blen
+            take = min(count, blen)
+            for i in range(take):
+                picked.append(bucket[(start + i) % blen])
+            rr[key] = (start + take) % blen
+            return picked
+
+        if hot_list:
+            # Give priority to HOT; reserve 1 slot for WARM if budget allows and WARM exists
+            warm_slots = 1 if (warm_list and max_this_cycle >= 3) else 0
+            hot_slots = max_this_cycle - warm_slots
+            targets.extend(_take_rr(hot_list, "hot", hot_slots))
+            if warm_slots:
+                targets.extend(_take_rr(warm_list, "warm", warm_slots))
+        elif warm_list:
+            targets.extend(_take_rr(warm_list, "warm", min(2, max_this_cycle)))
+        else:
+            # Cold only (sessions >2h old or idle test number): check 1 per cycle gently
+            targets.extend(_take_rr(cold_list, "cold", 1))
+
+        if now - rr["last_log"] >= 60.0:
+            rr["last_log"] = now
+            print(
+                f"[Nexor-IPRN] active poll: hot={len(hot_list)} warm={len(warm_list)} cold={len(cold_list)} "
+                f"| reqs_60s={len(recent_reqs)}/{_NEXOR_MAX_REQ_PER_MIN} | rem={rr['last_rem']}",
+                flush=True,
+            )
+
+    if not targets:
+        return []
+
+    found = []
+    for num in targets:
+        if _nexor_backoff_until.get(token, 0) > time.time():
+            break
+        st, item, _ = _nexor_iprn_fetch_sms_for_number(base_origin, token, num)
+        if st == 429:
+            break
+        if st == 200 and item:
+            found.append(item)
     return found
 
 
@@ -5715,6 +5855,10 @@ def _single_panel_worker(idx_ref):
         # Captcha panels always use 4 s (login is expensive).
         if p.get("type") == "Auto Captcha Panel":
             sleep_secs = 4
+        elif _is_nexor_iprn_panel(p):
+            # Nexor-IPRN enforces 60 req/min total across /api/sms/message;
+            # pacing ~3 s per 1-3 number batch keeps us smoothly under 50 req/min with zero 429s.
+            sleep_secs = 3.0
         else:
             base_interval = p.get("fetch_interval", 2)
             since_last = time.time() - _speed_tracker.get("last_otp_ts", 0)
