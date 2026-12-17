@@ -4677,7 +4677,7 @@ def parse_panel_response(response_text, p_config=None):
                             if len(val) >= 1:
                                 pot_msg = val
                                 break
-                    for k in ["cli", "client", "service", "app", "provider", "application"]:
+                    for k in ["cli", "client", "service", "app", "provider", "application", "from", "sender"]:
                         if k in lower_keys and str(lower_keys[k]).strip():
                             cli_hint = str(lower_keys[k]).strip()
                             break
@@ -5259,6 +5259,217 @@ def _enrich_and_forward_otp(item, panel_name, _recv_ts):
     _enqueue_otp_send(_dispatch_otp_to_users, num, otp, msg_text, app_full_name, prem_app_html, panel_name, _recv_ts, int(item.get("_dup_idx", 0) or 0))
 
 
+# ─── Nexor-IPRN per-number API helper (/api/sms/message + /api/sms/numbers) ──
+_nexor_alloc_cache = {}   # {(base_url, token): {"ts": float, "nums": set, "total": int, "samples": list, "ranges": dict}}
+_nexor_backoff_until = {} # {token: unix_ts}
+_nexor_lock = threading.Lock()
+
+
+def _is_nexor_iprn_panel(p: dict) -> bool:
+    if not isinstance(p, dict):
+        return False
+    u1 = str(p.get("api_url") or "").lower()
+    u2 = str(p.get("full_api_url") or "").lower()
+    combined = f"{u1} {u2}"
+    return ("nexor-iprn" in combined) or ("/api/sms/message" in combined) or ("/api/sms/numbers" in combined)
+
+
+def _nexor_iprn_config(p: dict):
+    """Return (base_origin, token, configured_number) for a Nexor-IPRN panel."""
+    from urllib.parse import urlparse, parse_qs
+    raw_url = (p.get("full_api_url") or p.get("api_url") or "").strip()
+    token = str(p.get("token") or "").strip()
+    cfg_num = ""
+    base_origin = "https://nexor-iprn.com"
+    if raw_url:
+        if not raw_url.startswith(("http://", "https://")):
+            raw_url = "https://" + raw_url
+        parsed_u = urlparse(raw_url)
+        if parsed_u.scheme and parsed_u.netloc:
+            base_origin = f"{parsed_u.scheme}://{parsed_u.netloc}"
+        qs = parse_qs(parsed_u.query)
+        if not token:
+            token = (qs.get("client_key") or qs.get("token") or qs.get("key") or [""])[0].strip()
+        num_q = (qs.get("number") or [""])[0]
+        cfg_num = re.sub(r'\D', '', num_q)
+    return base_origin, token, cfg_num
+
+
+def _nexor_iprn_get_allocated_numbers(base_origin: str, token: str, force_refresh: bool = False):
+    """Fetch & cache GET /api/sms/numbers (30 req/min limit -> cache 5 min)."""
+    ck = (base_origin, token)
+    now = time.time()
+    if not force_refresh:
+        with _nexor_lock:
+            cached = _nexor_alloc_cache.get(ck)
+            if cached and (now - cached["ts"] < 300):
+                return 200, cached["total"], cached["nums"], cached["samples"], cached["ranges"], ""
+    if _nexor_backoff_until.get(token, 0) > now:
+        return 429, 0, set(), [], {}, '{"error":"Rate limited"}'
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+        "User-Agent": "Mozilla/5.0",
+    }
+    try:
+        res = _get_session().get(f"{base_origin}/api/sms/numbers", headers=headers, timeout=12)
+        raw = res.text
+        if res.status_code == 429:
+            ra = 10
+            try:
+                ra = max(2, int(res.headers.get("Retry-After") or 10))
+            except Exception:
+                ra = 10
+            _nexor_backoff_until[token] = time.time() + ra
+            return 429, 0, set(), [], {}, raw
+        if res.status_code != 200:
+            return res.status_code, 0, set(), [], {}, raw
+        body = res.json() if raw else {}
+        data_list = body.get("data") or []
+        total = int(body.get("total") or len(data_list))
+        nums_set = set()
+        samples = []
+        ranges = {}
+        for row in data_list:
+            if not isinstance(row, dict):
+                continue
+            n_clean = re.sub(r'\D', '', str(row.get("number") or ""))
+            rng = str(row.get("range") or "").strip()
+            if n_clean:
+                nums_set.add(n_clean)
+                if len(samples) < 5:
+                    samples.append(n_clean)
+            if rng:
+                ranges[rng] = ranges.get(rng, 0) + 1
+        with _nexor_lock:
+            _nexor_alloc_cache[ck] = {
+                "ts": time.time(),
+                "nums": nums_set,
+                "total": total,
+                "samples": samples,
+                "ranges": ranges,
+            }
+        return 200, total, nums_set, samples, ranges, raw
+    except Exception as exc:
+        return 0, 0, set(), [], {}, str(exc)
+
+
+def _nexor_iprn_fetch_sms_for_number(base_origin: str, token: str, number: str):
+    """Call GET /api/sms/message?number=<digits> with Bearer auth."""
+    num_clean = re.sub(r'\D', '', str(number or ""))
+    if not num_clean:
+        return 0, None, ""
+    now = time.time()
+    if _nexor_backoff_until.get(token, 0) > now:
+        return 429, None, ""
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+        "User-Agent": "Mozilla/5.0",
+    }
+    try:
+        res = _get_session().get(
+            f"{base_origin}/api/sms/message",
+            headers=headers,
+            params={"number": num_clean},
+            timeout=7,
+        )
+        raw = res.text
+        if res.status_code == 429:
+            ra = 5
+            try:
+                ra = max(2, int(res.headers.get("Retry-After") or 5))
+            except Exception:
+                ra = 5
+            _nexor_backoff_until[token] = time.time() + ra
+            return 429, None, raw
+        if res.status_code != 200:
+            return res.status_code, None, raw
+        body = res.json() if raw else {}
+        msg_text = str(body.get("msg") or body.get("message") or "").strip()
+        if not msg_text:
+            return 200, None, raw
+        otp = extract_otp_code(msg_text)
+        if not otp:
+            return 200, None, raw
+        ret_num = re.sub(r'\D', '', str(body.get("number") or num_clean)) or num_clean
+        sender_cli = str(body.get("from") or body.get("sender") or body.get("cli") or "").strip() or (detect_service(msg_text) or "")
+        recv_ts = _parse_row_timestamp(body)
+        return 200, {
+            "number": ret_num,
+            "message": msg_text,
+            "otp": otp,
+            "cli": sender_cli,
+            "received_ts": recv_ts,
+        }, raw
+    except Exception as exc:
+        return 0, None, str(exc)
+
+
+def _poll_nexor_iprn_panel(p: dict):
+    """Poll Nexor-IPRN /api/sms/message in parallel for all active user & bulk numbers belonging to this account."""
+    base_origin, token, cfg_num = _nexor_iprn_config(p)
+    if not token:
+        return []
+    now = time.time()
+    if _nexor_backoff_until.get(token, 0) > now:
+        return []
+
+    st_alloc, _total, alloc_nums, _samples, _ranges, _raw = _nexor_iprn_get_allocated_numbers(base_origin, token)
+    if st_alloc == 401:
+        return []
+
+    # Gather all active numbers currently held by users (Get Number + Bulk Number)
+    active_nums = []
+    seen = set()
+    for _uid, _sess in list(user_active_sessions.items()):
+        for n in (_sess.get("nums") or []):
+            nc = re.sub(r'\D', '', str(n))
+            if nc and nc not in seen:
+                if (not alloc_nums) or (nc in alloc_nums):
+                    seen.add(nc)
+                    active_nums.append(nc)
+    try:
+        with bulk_sessions_lock:
+            _b_snap = list(bulk_sessions.values())
+        for bs in _b_snap:
+            if float(bs.get("expires_at") or 0) < now:
+                continue
+            for n in (bs.get("numbers") or []):
+                nc = re.sub(r'\D', '', str(n))
+                if nc and nc not in seen:
+                    if (not alloc_nums) or (nc in alloc_nums):
+                        seen.add(nc)
+                        active_nums.append(nc)
+    except Exception:
+        pass
+
+    # Fallback: if admin put a real allocated number in the URL and no users are active yet, poll it too
+    if not active_nums and cfg_num and (not alloc_nums or cfg_num in alloc_nums):
+        active_nums.append(cfg_num)
+
+    if not active_nums:
+        return []
+
+    # Cap per cycle to keep polling fast and avoid excessive requests
+    targets = active_nums[:40]
+    found = []
+    def _check_num(num):
+        st, item, _ = _nexor_iprn_fetch_sms_for_number(base_origin, token, num)
+        return item if st == 200 and item else None
+
+    if len(targets) == 1:
+        it = _check_num(targets[0])
+        if it:
+            found.append(it)
+    else:
+        with ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
+            for it in pool.map(_check_num, targets):
+                if it:
+                    found.append(it)
+    return found
+
+
 # ─── Per-panel worker: each panel runs in its own thread ─────────────────────
 # Previously ALL panels ran sequentially in one loop.  A single slow panel
 # (e.g. 15 s network timeout on login) would freeze every other panel for the
@@ -5360,38 +5571,46 @@ def _single_panel_worker(idx_ref):
 
             # ── API Panel ───────────────────────────────────────────────────
             elif p.get("api_url") or p.get("full_api_url"):
-                full_url = p.get("full_api_url", "").strip()
-                url      = p.get("api_url", "").strip()
-                token    = p.get("token", "").strip()
-                if not full_url and not url:
-                    time.sleep(5)
-                    continue
-
-                urls_to_try = []
-                if full_url:
-                    urls_to_try.append(full_url)
+                if _is_nexor_iprn_panel(p):
+                    parsed_data = _poll_nexor_iprn_panel(p)
                 else:
-                    if "{token}" in url or "{key}" in url:
-                        urls_to_try.append(url.replace("{token}", token).replace("{key}", token))
-                    elif "token=" in url or "key=" in url:
-                        urls_to_try.append(url)
-                    else:
-                        sep = '&' if '?' in url else '?'
-                        urls_to_try.append(f"{url}{sep}token={token}")
-                        urls_to_try.append(f"{url}{sep}key={token}&start=0")
-                        urls_to_try.append(f"{url}{sep}key={token}")
-
-                for try_url in urls_to_try:
-                    try:
-                        res = requests.get(try_url, headers=_api_headers, timeout=10)
-                        parsed_data = parse_panel_response(res.text, p)
-                        if parsed_data:
-                            if not full_url and try_url != url and token:
-                                p["api_url"] = try_url.replace(token, "{token}")
-                                save_db()
-                            break
-                    except Exception:
+                    full_url = p.get("full_api_url", "").strip()
+                    url      = p.get("api_url", "").strip()
+                    token    = p.get("token", "").strip()
+                    if not full_url and not url:
+                        time.sleep(5)
                         continue
+
+                    urls_to_try = []
+                    if full_url:
+                        urls_to_try.append(full_url)
+                    else:
+                        if "{token}" in url or "{key}" in url:
+                            urls_to_try.append(url.replace("{token}", token).replace("{key}", token))
+                        elif "token=" in url or "key=" in url:
+                            urls_to_try.append(url)
+                        else:
+                            sep = '&' if '?' in url else '?'
+                            urls_to_try.append(f"{url}{sep}token={token}")
+                            urls_to_try.append(f"{url}{sep}client_key={token}")
+                            urls_to_try.append(f"{url}{sep}key={token}&start=0")
+                            urls_to_try.append(f"{url}{sep}key={token}")
+
+                    req_hdrs = dict(_api_headers)
+                    if token:
+                        req_hdrs["Authorization"] = f"Bearer {token}"
+
+                    for try_url in urls_to_try:
+                        try:
+                            res = _get_session().get(try_url, headers=req_hdrs, timeout=10)
+                            parsed_data = parse_panel_response(res.text, p)
+                            if parsed_data:
+                                if not full_url and try_url != url and token:
+                                    p["api_url"] = try_url.replace(token, "{token}")
+                                    save_db()
+                                break
+                        except Exception:
+                            continue
             else:
                 time.sleep(5)
                 continue
@@ -12809,7 +13028,70 @@ def _handle_callback_inner(call):
                     if wait_msg_id: delete_message(chat_id, wait_msg_id)
                     send_message(chat_id, render_body_text("❌ Please Set API URL or Full API URL first!"))
                     return
-                
+
+                # Dedicated smart test for Nexor-IPRN (/api/sms/message & /api/sms/numbers)
+                if _is_nexor_iprn_panel(p):
+                    base_origin, nx_tok, cfg_num = _nexor_iprn_config(p)
+                    if not nx_tok:
+                        if wait_msg_id: delete_message(chat_id, wait_msg_id)
+                        send_message(chat_id, render_body_text("❌ <b>Missing API Token!</b>\nPlease set your Nexor-IPRN API Key in <b>Set Token</b>."))
+                        return
+                    st_num, total_alloc, alloc_set, sample_nums, range_counts, raw_alloc = _nexor_iprn_get_allocated_numbers(base_origin, nx_tok, force_refresh=True)
+                    if st_num == 401:
+                        if wait_msg_id: delete_message(chat_id, wait_msg_id)
+                        send_message(chat_id, render_body_text("❌ <b>Connection Failed (401 Unauthorized)!</b>\nYour Nexor-IPRN API key is invalid."))
+                        return
+                    if st_num != 200:
+                        if wait_msg_id: delete_message(chat_id, wait_msg_id)
+                        send_message(chat_id, render_body_text(f"❌ <b>Connection Failed (HTTP {st_num})!</b>\n<code>{html.escape(str(raw_alloc)[:250])}</code>"))
+                        return
+
+                    # Check active user numbers first, then allocated samples for any live SMS
+                    probe_nums = []
+                    for _u, _s in list(user_active_sessions.items()):
+                        for _n in (_s.get("nums") or []):
+                            _nc = re.sub(r'\D', '', str(_n))
+                            if _nc and _nc in alloc_set and _nc not in probe_nums:
+                                probe_nums.append(_nc)
+                    if cfg_num and cfg_num in alloc_set and cfg_num not in probe_nums:
+                        probe_nums.append(cfg_num)
+                    for _sn in sample_nums:
+                        if _sn not in probe_nums:
+                            probe_nums.append(_sn)
+                    parsed = []
+                    for _pn in probe_nums[:3]:
+                        _st_m, _it_m, _raw_m = _nexor_iprn_fetch_sms_for_number(base_origin, nx_tok, _pn)
+                        if _st_m == 200 and _it_m:
+                            parsed.append(_it_m)
+                    if wait_msg_id: delete_message(chat_id, wait_msg_id)
+
+                    top_ranges = ", ".join(
+                        f"{html.escape(rk)} ({rv})"
+                        for rk, rv in sorted(range_counts.items(), key=lambda kv: kv[1], reverse=True)[:5]
+                    ) or "N/A"
+                    sample_preview = ", ".join(f"<code>+{sn}</code>" for sn in sample_nums[:3]) or "N/A"
+                    txt = (
+                        f"✅ <b>Nexor-IPRN Connected Successfully!</b>\n\n"
+                        f"🌐 <b>Base URL:</b> <code>{html.escape(base_origin)}</code>\n"
+                        f"📱 <b>Allocated Numbers:</b> <b>{total_alloc:,}</b>\n"
+                        f"📡 <b>Top Ranges:</b> {top_ranges}\n"
+                        f"🔢 <b>Sample Numbers:</b> {sample_preview}\n"
+                    )
+                    if parsed:
+                        txt += "\n🎯 <b>Live SMS Sample:</b>\n"
+                        for i_s, sample in enumerate(parsed[:3], 1):
+                            txt += (
+                                f"<b>{i_s}.</b> 📱 <code>{sample['number']}</code> | "
+                                f"🔐 <code>{sample['otp']}</code> ({html.escape(sample.get('cli') or 'SMS')})\n"
+                            )
+                    else:
+                        txt += (
+                            "\nℹ️ <i>No SMS in the last 10 minutes on the sampled numbers (normal when idle). "
+                            "Live OTP monitoring will automatically poll every active user &amp; bulk number from your account!</i>"
+                        )
+                    send_message(chat_id, render_body_text(txt))
+                    return
+
                 urls_to_try = []
                 if full_url:
                     urls_to_try.append(full_url)
@@ -12821,15 +13103,18 @@ def _handle_callback_inner(call):
                     else:
                         sep = '&' if '?' in url else '?'
                         urls_to_try.append(f"{url}{sep}token={token}")
+                        urls_to_try.append(f"{url}{sep}client_key={token}")
                         urls_to_try.append(f"{url}{sep}key={token}&start=0")
                         urls_to_try.append(f"{url}{sep}key={token}")
                     
                 parsed = []
                 raw_text = ""
                 headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'}
+                if token:
+                    headers["Authorization"] = f"Bearer {token}"
                 for try_url in urls_to_try:
                     try:
-                        res = requests.get(try_url, headers=headers, timeout=10)
+                        res = _get_session().get(try_url, headers=headers, timeout=10)
                         raw_text = res.text
                         parsed = parse_panel_response(raw_text, p)
                         if parsed:
