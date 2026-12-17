@@ -5462,15 +5462,22 @@ def _poll_nexor_iprn_panel(p: dict):
     except Exception:
         pass
 
-    # Fallback: if admin put a real allocated number in the URL and no users are active yet, poll it too
-    if not active_nums and cfg_num and (not alloc_nums or cfg_num in alloc_nums):
+    # Fallback / General polling: if no users have active sessions yet, or to ensure
+    # we catch all incoming SMS across the account, poll all allocated numbers (or samples)
+    if not active_nums and alloc_nums:
+        active_nums = list(alloc_nums)[:50]
+    elif not active_nums and cfg_num:
         active_nums.append(cfg_num)
+    elif alloc_nums:
+        # Also include up to 20 allocated numbers alongside user numbers so background OTPs arrive
+        extra_alloc = [an for an in list(alloc_nums) if an not in active_nums][:20]
+        active_nums.extend(extra_alloc)
 
     if not active_nums:
         return []
 
     # Cap per cycle to keep polling fast and avoid excessive requests
-    targets = active_nums[:40]
+    targets = active_nums[:50]
     found = []
     def _check_num(num):
         st, item, _ = _nexor_iprn_fetch_sms_for_number(base_origin, token, num)
