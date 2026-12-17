@@ -18,6 +18,13 @@ from concurrent.futures import ThreadPoolExecutor
 from bs4 import BeautifulSoup
 from datetime import datetime, timezone, timedelta
 from urllib.parse import urljoin
+from number_upload_parser import (
+    ITU_COUNTRY_DB,
+    detect_country_from_number,
+    lookup_country_by_key,
+    is_supported_upload_filename,
+    extract_numbers_from_upload,
+)
 
 try:
     sys.stdout.reconfigure(line_buffering=True)
@@ -79,9 +86,9 @@ BASE_URL = f"https://api.telegram.org/bot{TOKEN}"
 # Spawning 10,000 native threads would exhaust memory and destabilize Telegram.
 LOGICAL_WORKER_CAP = 10_000
 _IS_RENDER = bool(os.environ.get("RENDER") or os.environ.get("RENDER_SERVICE_ID"))
-REAL_MESSAGE_WORKERS = int(os.environ.get("REAL_MESSAGE_WORKERS", 32 if _IS_RENDER else 256))
-REAL_CALLBACK_WORKERS = int(os.environ.get("REAL_CALLBACK_WORKERS", 24 if _IS_RENDER else 128))
-OTP_SENDER_THREADS = int(os.environ.get("OTP_SENDER_THREADS", 16 if _IS_RENDER else 50))
+REAL_MESSAGE_WORKERS = int(os.environ.get("REAL_MESSAGE_WORKERS", 48 if _IS_RENDER else 256))
+REAL_CALLBACK_WORKERS = int(os.environ.get("REAL_CALLBACK_WORKERS", 36 if _IS_RENDER else 128))
+OTP_SENDER_THREADS = int(os.environ.get("OTP_SENDER_THREADS", 20 if _IS_RENDER else 50))
 FILE_URL = f"https://api.telegram.org/file/bot{TOKEN}/"
 
 _owner_id_raw = _sanitize_owner_id(os.environ.get("BOT_OWNER_ID") or BOT_OWNER_ID_HARDCODED)
@@ -2395,17 +2402,21 @@ def _fs_batch_id(service, country):
 def _fs_file_path(service, country):
     return os.path.join(NUMBERS_DIR, f"{_fs_sanitize(country)}_{_fs_sanitize(service)}.txt")
 
-def _fs_sync_batch(batch_id):
-    """Rewrite (or remove) the local numbers/*.txt backup file so it always
-    mirrors the current numbers actually left in that batch. Called after
-    every add/remove so a bot restart can restore stock straight from disk."""
+_fs_sync_pending = set()
+_fs_sync_lock = threading.Lock()
+_fs_sync_running = threading.Event()
+
+def _fs_sync_batch_now(batch_id):
+    """Actual disk write for one batch's numbers/*.txt mirror."""
     b = number_batches.get(batch_id)
     try:
         if not b:
             return
         service, country = b.get("service", "UNKNOWN"), b.get("country", "UNKNOWN")
         path = _fs_file_path(service, country)
-        nums = [str(n.get("num", "")) for n in b.get("numbers", []) if n.get("num")]
+        with number_batches_lock:
+            b_cur = number_batches.get(batch_id)
+            nums = [str(n.get("num", "")) for n in (b_cur.get("numbers", []) if b_cur else []) if n.get("num")]
         if nums:
             with open(path, "w", encoding="utf-8") as f:
                 f.write("\n".join(nums) + "\n")
@@ -2413,6 +2424,34 @@ def _fs_sync_batch(batch_id):
             os.remove(path)
     except Exception:
         pass
+
+def _fs_sync_batch(batch_id):
+    """Non-blocking coalesced mirror write so Get Number / Change Number never wait on disk I/O."""
+    if not batch_id:
+        return
+    with _fs_sync_lock:
+        _fs_sync_pending.add(batch_id)
+    if _fs_sync_running.is_set():
+        return
+    _fs_sync_running.set()
+    def _flush_loop():
+        try:
+            while True:
+                time.sleep(0.25)
+                with _fs_sync_lock:
+                    if not _fs_sync_pending:
+                        break
+                    todo = list(_fs_sync_pending)
+                    _fs_sync_pending.clear()
+                for bid in todo:
+                    _fs_sync_batch_now(bid)
+        finally:
+            _fs_sync_running.clear()
+            with _fs_sync_lock:
+                has_more = bool(_fs_sync_pending)
+            if has_more:
+                _fs_sync_batch(next(iter(_fs_sync_pending), None))
+    threading.Thread(target=_flush_loop, daemon=True, name="fs-sync").start()
 
 def _fs_remove_file_for(service, country):
     try:
@@ -2723,6 +2762,23 @@ def _housekeeping_thread():
             for uid in stale_cd:
                 user_cooldowns.pop(uid, None)
 
+            # 6b. Prune old expired bulk_sessions (>12h past expiry) from RAM & SQLite
+            try:
+                stale_bulk_ids = []
+                with bulk_sessions_lock:
+                    for bsid, bs in list(bulk_sessions.items()):
+                        if float(bs.get("expires_at") or 0) < now - 43200:
+                            bulk_sessions.pop(bsid, None)
+                            stale_bulk_ids.append(bsid)
+                if stale_bulk_ids:
+                    with db_lock:
+                        _cb = get_db_conn()
+                        _cb.executemany("DELETE FROM bulk_sessions WHERE session_id=?", [(x,) for x in stale_bulk_ids])
+                        _cb.commit()
+                        _cb.close()
+            except Exception:
+                pass
+
             # 7. Persist daily_otps + today_stats → DB so OTP Status / Today leaderboard survive restarts
             try:
                 with db_lock:
@@ -2947,6 +3003,17 @@ _poll_adapter = HTTPAdapter(pool_connections=8, pool_maxsize=16, max_retries=_Re
 tg_session.mount("https://", _poll_adapter)
 tg_session.mount("http://", _poll_adapter)
 
+# Reusable warm background pool for fire-and-forget Telegram calls (answerCallbackQuery,
+# async message cleanups, etc.). Reusing these threads keeps their thread-local TLS sockets
+# alive instead of spawning new threads and repeating DNS+TLS handshakes on every click!
+_BG_TG_POOL = ThreadPoolExecutor(max_workers=10, thread_name_prefix="bg-tg")
+
+def _bg_tg_submit(fn, *args, **kwargs):
+    try:
+        _BG_TG_POOL.submit(fn, *args, **kwargs)
+    except Exception:
+        pass
+
 def api_call(method, payload=None, _retry=3, _timeout=10, _session=None):
     url = f"{BASE_URL}/{method}"
     sess = _session or _get_session()
@@ -2965,7 +3032,7 @@ def api_call(method, payload=None, _retry=3, _timeout=10, _session=None):
             return data
         except Exception as _api_exc:
             if attempt < _retry - 1:
-                time.sleep(0.5)
+                time.sleep(0.2)
                 continue
             print(f"[TG API EXC] {method} -> {type(_api_exc).__name__}: {_api_exc}", flush=True)
             return {}
@@ -3209,9 +3276,10 @@ def send_message(chat_id, text, reply_markup=None, parse_mode="HTML"):
                 fb0["reply_markup"] = fb0_rm
             res0 = api_call("sendMessage", fb0)
             if res0.get("ok"):
-                if _btn_ids_checked_ok and not _bot_btn_icons_blocked:
+                _d0_up = desc0.upper()
+                if (_btn_ids_checked_ok or any(k in _d0_up for k in ("BUTTON_ICON", "CUSTOM_EMOJI", "DOCUMENT_INVALID"))) and not _bot_btn_icons_blocked:
                     _bot_btn_icons_blocked = True
-                    print("⚡ [fast-mode] Telegram rejected verified button icon_custom_emoji_id for this bot; skipping button icons for instant replies (body <tg-emoji> & button colors kept).", flush=True)
+                    print("⚡ [fast-mode] Telegram rejected button icon_custom_emoji_id for this bot; using instant fallback emojis (body <tg-emoji> & button colors kept).", flush=True)
                 return res0
         # Fallback 2: strip <tg-emoji> from text + button icons, keep button style
         fb1_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=False) if reply_markup else None
@@ -3336,7 +3404,7 @@ def send_otp_message(chat_id, text, reply_markup=None, parse_mode="HTML", _attem
 
 def send_photo(chat_id, photo_url_or_file_id, caption="", reply_markup=None, parse_mode="HTML"):
     safe_cap = _truncate_tg_text(caption, limit=1020)
-    init_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=False, strip_style=False) if reply_markup else None
+    init_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=_bot_btn_icons_blocked, strip_style=False) if reply_markup else None
     payload = {"chat_id": chat_id, "photo": photo_url_or_file_id, "caption": safe_cap, "parse_mode": parse_mode}
     if init_rm:
         payload["reply_markup"] = init_rm
@@ -3404,9 +3472,10 @@ def edit_message(chat_id, message_id, text, reply_markup=None, parse_mode="HTML"
                 fb0["reply_markup"] = fb0_rm
             res0 = api_call("editMessageText", fb0)
             if res0.get("ok") or "message is not modified" in str(res0.get("description", "")).lower():
-                if _btn_ids_checked_ok and not _bot_btn_icons_blocked:
+                _d_up = desc.upper()
+                if (_btn_ids_checked_ok or any(k in _d_up for k in ("BUTTON_ICON", "CUSTOM_EMOJI", "DOCUMENT_INVALID"))) and not _bot_btn_icons_blocked:
                     _bot_btn_icons_blocked = True
-                    print("⚡ [fast-mode] Telegram rejected verified button icon_custom_emoji_id for this bot; skipping button icons for instant replies (body <tg-emoji> & button colors kept).", flush=True)
+                    print("⚡ [fast-mode] Telegram rejected button icon_custom_emoji_id for this bot; using instant fallback emojis (body <tg-emoji> & button colors kept).", flush=True)
                 return res0
         # Fallback 2: strip <tg-emoji> + button icons, keep button style
         fb1_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=False) if reply_markup else None
@@ -3461,7 +3530,12 @@ def answer_callback(callback_id, text="", show_alert=False):
     _tl.cb_answered = True
     if not callback_id or callback_id == "internal":
         return {}
-    return api_call("answerCallbackQuery", {"callback_query_id": callback_id, "text": text, "show_alert": show_alert})
+    payload = {"callback_query_id": callback_id, "text": text, "show_alert": show_alert}
+    if not text and not show_alert:
+        # Empty spinner-clear ack: fire-and-forget on warm keep-alive pool (0ms handler delay!)
+        _bg_tg_submit(api_call, "answerCallbackQuery", payload, 1, 4)
+        return {"ok": True}
+    return api_call("answerCallbackQuery", payload, _retry=1, _timeout=6)
 
 def _edit_or_send(chat_id, message_id, text, reply_markup=None, parse_mode="HTML"):
     """Edit an inline-menu message, falling back to a new message.
@@ -3647,13 +3721,10 @@ def _normalize_number_digits(num):
     return digits
 
 def get_flag_info_from_num(num):
-    clean = _normalize_number_digits(num)
     flags_db = bot_settings.get("premium_flags", {})
-    sorted_codes = sorted(flags_db.keys(), key=len, reverse=True)
-    for code in sorted_codes:
-        if clean.startswith(code):
-            data = flags_db[code]
-            return data["char"], data.get("iso", "XX"), data.get("id")
+    info = detect_country_from_number(num, flags_db)
+    if info:
+        return info["char"], info.get("iso", "XX"), info.get("id")
     return "🌍", "XX", None
 
 def get_flag_and_code(num):
@@ -3661,23 +3732,19 @@ def get_flag_and_code(num):
     return char, iso
 
 def _get_phone_prefix(num):
-    """Return the phone-country-prefix code (e.g. '880') that matches num, or '' if unknown."""
-    clean = _normalize_number_digits(num)
+    """Return the phone-country-prefix code (e.g. '880', '39', '1') that matches num, or '' if unknown."""
     flags_db = bot_settings.get("premium_flags", {})
-    sorted_codes = sorted(flags_db.keys(), key=len, reverse=True)
-    for code in sorted_codes:
-        if clean.startswith(code):
-            return code
+    info = detect_country_from_number(num, flags_db)
+    if info:
+        return info.get("dial") or info.get("key") or ""
     return ""
 
 def get_flag_info_html(num_or_iso):
-    if len(num_or_iso) == 2:
-        for code, data in bot_settings.get("premium_flags", {}).items():
-            if data.get("iso") == num_or_iso:
-                eid = data.get("id")
-                char = data.get("char")
-                if eid: return f'<tg-emoji emoji-id="{eid}">{char}</tg-emoji>'
-                return char
+    flags_db = bot_settings.get("premium_flags", {})
+    if len(str(num_or_iso or "")) == 2:
+        info = lookup_country_by_key(num_or_iso, flags_db)
+        if info:
+            return info["flag_html"]
         return "🌍"
         
     char, _, eid = get_flag_info_from_num(num_or_iso)
@@ -4511,14 +4578,21 @@ def send_force_join_msg(chat_id):
 
 def is_user_banned(user_id):
     if is_admin(user_id): return False
-    if user_id in user_banned_cache and time.time() - user_banned_cache[user_id]['time'] < 60:
-        return user_banned_cache[user_id]['banned']
+    now_b = time.time()
+    cached_b = user_banned_cache.get(user_id)
+    if cached_b and now_b - cached_b['time'] < 60:
+        return cached_b['banned']
+    u_cached = user_cache.get(user_id)
+    if u_cached is not None:
+        banned = bool(u_cached.get("banned", False))
+        user_banned_cache[user_id] = {'banned': banned, 'time': now_b}
+        return banned
     with db_lock:
         conn = get_db_conn()
         row = conn.execute("SELECT banned FROM users WHERE user_id=?", (user_id,)).fetchone()
         conn.close()
     banned = bool(row[0]) if row else False
-    user_banned_cache[user_id] = {'banned': banned, 'time': time.time()}
+    user_banned_cache[user_id] = {'banned': banned, 'time': now_b}
     return banned
 
 
@@ -7621,8 +7695,8 @@ def _run_stock_broadcast(txt, kb):
 
     def _bc_one(u_id):
         try:
-            requests.post(url, json={"chat_id": u_id, "text": txt, "parse_mode": "HTML",
-                                      "disable_web_page_preview": True, "reply_markup": kb}, timeout=10)
+            _get_session().post(url, json={"chat_id": u_id, "text": txt, "parse_mode": "HTML",
+                                            "disable_web_page_preview": True, "reply_markup": kb}, timeout=10)
         except Exception:
             pass
 
@@ -7700,7 +7774,15 @@ def _sched_job_label(job):
     if job.get("kind") == "upd":
         svc, ctry = td.get("upd_service", "?"), td.get("upd_country", "?")
     else:
-        svc, ctry = td.get("service", "?"), td.get("auto_country_key") or "auto"
+        svc = td.get("service", "?")
+        cgroups = td.get("country_groups") or []
+        if len(cgroups) > 1:
+            top_names = ", ".join(g.get("name", g.get("key", "?")) for g in cgroups[:3])
+            if len(cgroups) > 3:
+                top_names += f" +{len(cgroups) - 3}"
+            ctry = f"{len(cgroups)} Countries ({top_names})"
+        else:
+            ctry = td.get("auto_country_name") or td.get("auto_country_key") or "auto"
     return f"{html.escape(str(svc))} | {html.escape(str(ctry))} | {len(td.get('numbers', []))} nums"
 
 def _sched_offer(chat_id, kind, td):
@@ -8078,7 +8160,7 @@ def _ulog_capture(chat_id, msg):
 
 def _ulog_post(method, payload):
     for _ in range(2):
-        r = requests.post(f"{BASE_URL}/{method}", json=payload, timeout=30).json()
+        r = _get_session().post(f"{BASE_URL}/{method}", json=payload, timeout=30).json()
         if r.get("ok"):
             return r
         if r.get("error_code") == 429:
@@ -8141,7 +8223,94 @@ def _finalize_number_upload(chat_id, td_override=None):
         service = td.get("service", "UNKNOWN")
         raw_numbers = td.get("numbers", [])
         filename = td.get("filename", "")
+        country_groups = td.get("country_groups") or []
+        flags_db_up = bot_settings.get("premium_flags", {})
 
+        # ── Multi-country file: split & save each country into its own batch ──
+        if len(country_groups) > 1:
+            added_batches = []
+            total_added = 0
+            for grp in country_groups:
+                c_key = grp.get("key") or "UNKNOWN"
+                c_nums = []
+                for num in grp.get("numbers", []):
+                    num = str(num).strip()
+                    if num:
+                        if not num.startswith("+"):
+                            num = "+" + num
+                        c_nums.append(num)
+                if not c_nums:
+                    continue
+                c_name, c_flag_html = _flag_display(c_key)
+                if c_name == c_key and grp.get("name"):
+                    c_name = grp["name"]
+                if c_flag_html == "🏳️" and grp.get("flag_html"):
+                    c_flag_html = grp["flag_html"]
+
+                batch_id = _fs_batch_id(service, c_key)
+                with number_batches_lock:
+                    if batch_id in number_batches:
+                        number_batches[batch_id]["numbers"].extend({"num": n, "shares": 0, "used_by": []} for n in c_nums)
+                        number_batches[batch_id]["filename"] = filename
+                    else:
+                        number_batches[batch_id] = {
+                            "filename": filename, "service": service, "country": c_key,
+                            "numbers": [{"num": n, "shares": 0, "used_by": []} for n in c_nums]
+                        }
+                    total_uploaded_stats += len(c_nums)
+                _fs_sync_batch(batch_id)
+                _lot_register(chat_id, service, c_key, c_nums, filename)
+                total_added += len(c_nums)
+                added_batches.append((c_key, c_name, c_flag_html, len(c_nums)))
+
+            if not total_added:
+                send_message(chat_id, render_body_text("❌ No valid numbers found in the file. Please upload again."))
+                return
+
+            save_db()
+            app_full_name, prem_app_html = get_service_info_html(service)
+            primary_key = added_batches[0][0]
+            otp_price = _get_batch_price(service, primary_key)
+
+            breakdown_lines = [
+                f"  • {fl} <b>{html.escape(str(cn))}</b> — <code>{cnt}</code>"
+                for _, cn, fl, cnt in added_batches[:15]
+            ]
+            if len(added_batches) > 15:
+                breakdown_lines.append(f"  • <i>...and {len(added_batches) - 15} more countries</i>")
+
+            admin_summary = (
+                f"{PEM['ok']} <b>{total_added} numbers added across {len(added_batches)} countries!</b>\n"
+                f"📦 Service: <b>{service}</b>\n"
+                f"💰 OTP Price: <b>{format_currency(otp_price)}</b>\n\n"
+                f"🌍 <b>Countries Detected:</b>\n" + "\n".join(breakdown_lines)
+            )
+
+            new_tag_html  = '<tg-emoji emoji-id="6271473763439612077">🆕</tg-emoji>'
+            up_arrow_html = '<tg-emoji emoji-id="5118734498590098251">⬆️</tg-emoji>'
+            total_html    = '<tg-emoji emoji-id="5444856076954520455">🧾</tg-emoji>'
+            card_html     = '<tg-emoji emoji-id="5445353829304387411">💳</tg-emoji>'
+            price_line = f"\n{card_html} OTP Rate: <b>{format_currency(otp_price)}</b>" if float(otp_price) > 0 else f"\n{card_html} OTP Rate: <b>No reward</b>"
+            top_flags = " ".join(fl for _, _, fl, _ in added_batches[:6])
+            broadcast_txt = render_body_text(
+                f"{new_tag_html} <b>New Stock Added</b> {up_arrow_html}\n\n"
+                f"{top_flags} | {_format_svc(app_full_name, prem_app_html)}\n"
+                f"{total_html} TOTALL : <b>{total_added}</b> Numbers ({len(added_batches)} Countries){price_line}"
+            )
+            broadcast_kb = {"inline_keyboard": [[{
+                "text": "  Get Number", "icon_custom_emoji_id": "5460907099884104609",
+                "callback_data": f"ntf_get_{service}||{primary_key}", "style": "success"
+            }]]}
+
+            if bot_settings.get("numbers_broadcast_on", True):
+                _ask_stock_broadcast(chat_id, admin_summary, broadcast_txt, broadcast_kb)
+            else:
+                send_message(chat_id, render_body_text(
+                    admin_summary + "\n\n🔕 Numbers Broadcast is OFF — no notification sent to users."
+                ))
+            return
+
+        # ── Single-country upload ──
         clean_nums = []
         for num in raw_numbers:
             num = str(num).strip()
@@ -8153,32 +8322,30 @@ def _finalize_number_upload(chat_id, td_override=None):
             send_message(chat_id, render_body_text("❌ No valid numbers found in the file. Please upload again."))
             return
 
-        flags_db_up = bot_settings.get("premium_flags", {})
         prem_flag_html = f"{PEM['world']} "
 
-        # Use country pre-detected during service entry (may include suffix), else auto-detect
+        # Use country pre-detected during upload/service entry (may include suffix), else accurate majority detection
         if td.get("auto_country_key"):
             auto_country_key = td["auto_country_key"]
-            auto_country_name = td.get("auto_country_name", auto_country_key)
-            base_code = auto_country_key.split(" ")[0]
-            fd = flags_db_up.get(base_code, {})
-            flag_char_up = fd.get("char", "🏳️")
-            flag_eid_up = fd.get("id")
-            prem_flag_html = f'<tg-emoji emoji-id="{flag_eid_up}">{flag_char_up}</tg-emoji>' if flag_eid_up else flag_char_up
+            auto_country_name, prem_flag_html = _flag_display(auto_country_key)
+            if auto_country_name == auto_country_key and td.get("auto_country_name"):
+                auto_country_name = td["auto_country_name"]
         else:
             auto_country_key = "UNKNOWN"
             auto_country_name = "Unknown"
-            first_num = clean_nums[0].replace("+", "").replace(" ", "") if clean_nums else ""
-            sorted_codes = sorted(flags_db_up.keys(), key=len, reverse=True)
-            for code in sorted_codes:
-                if first_num.startswith(code):
-                    fd = flags_db_up[code]
-                    auto_country_key = code
-                    auto_country_name = fd.get("name", code)
-                    flag_char_up = fd.get("char", "🏳️")
-                    flag_eid_up = fd.get("id")
-                    prem_flag_html = f'<tg-emoji emoji-id="{flag_eid_up}">{flag_char_up}</tg-emoji>' if flag_eid_up else flag_char_up
-                    break
+            votes = Counter()
+            info_by_key = {}
+            for n in clean_nums[:200]:
+                det = detect_country_from_number(n, flags_db_up)
+                if det:
+                    votes[det["key"]] += 1
+                    info_by_key[det["key"]] = det
+            if votes:
+                best_k = votes.most_common(1)[0][0]
+                best_info = info_by_key[best_k]
+                auto_country_key = best_k
+                auto_country_name = best_info["name"]
+                prem_flag_html = best_info["flag_html"]
 
         batch_id = _fs_batch_id(service, auto_country_key)
         with number_batches_lock:
@@ -8217,14 +8384,14 @@ def _finalize_number_upload(chat_id, td_override=None):
         if num_bc_on:
             _ask_stock_broadcast(chat_id,
                 f"{PEM['ok']} <b>{len(clean_nums)} numbers added!</b>\n"
-                f"📍 Country: <b>{auto_country_name}</b>\n"
+                f"📍 Country: {prem_flag_html} <b>{auto_country_name}</b>\n"
                 f"📦 Service: <b>{service}</b>\n"
                 f"💰 OTP Price: <b>{format_currency(otp_price)}</b>",
                 broadcast_txt, broadcast_kb)
         else:
             send_message(chat_id, render_body_text(
                 f"{PEM['ok']} <b>{len(clean_nums)} numbers added!</b>\n"
-                f"📍 Country: <b>{auto_country_name}</b>\n"
+                f"📍 Country: {prem_flag_html} <b>{auto_country_name}</b>\n"
                 f"📦 Service: <b>{service}</b>\n"
                 f"💰 OTP Price: <b>{format_currency(otp_price)}</b>\n\n"
                 f"🔕 Numbers Broadcast is OFF — no notification sent to users."
@@ -8255,17 +8422,17 @@ def _all_stocked_numbers_set():
 
 def _flag_display(code):
     """Return (display_name, flag_html) for a country/phone-code key.
-    Handles suffixed keys like '966 1' by looking up base code '966' and
-    appending the suffix to the display name → 'Saudi Arabia 1'.
+    Handles suffixed keys like '966 1', 'CA 1', '243 2' and falls back to the
+    complete ITU-T E.164 country database for countries not in premium_flags.
     """
     flags_db = bot_settings.get("premium_flags", {})
 
     # Split off numeric suffix if present (e.g. "966 1" → base="966", suffix=" 1")
-    parts = code.rsplit(" ", 1)
+    parts = str(code or "").rsplit(" ", 1)
     if len(parts) == 2 and parts[1].isdigit():
         base_code, suffix = parts[0], f" {parts[1]}"
     else:
-        base_code, suffix = code, ""
+        base_code, suffix = str(code or ""), ""
 
     for fc, fd in flags_db.items():
         iso = fd.get("iso", "").upper()
@@ -8278,44 +8445,33 @@ def _flag_display(code):
             fhtml = f'<tg-emoji emoji-id="{feid}">{fchar}</tg-emoji>' if feid else fchar
             return fd.get("name", code) + suffix, fhtml
 
-    return code, "🏳️"
+    # Complete ITU-T E.164 fallback (Canada, Kazakhstan, DR Congo, Bosnia, Kosovo, etc.)
+    itu_info = lookup_country_by_key(str(code or ""), flags_db)
+    if itu_info:
+        return itu_info["name"], itu_info["flag_html"]
+
+    return str(code or "Unknown"), "🏳️"
 
 def _num_display(num, country, cc_on):
-    """Return display string for a number with or without country code prefix.
-
-    CC-stripping strategies (applied in order, first match wins):
-      S1 — numeric country key  : "966" / "966 1"  → strip "966"
-      S2 — premium_flags lookup : use the flag dict's numeric keys as an
-           authoritative dial-code database; pick the longest matching prefix
-           so "966" beats "9" and "92" beats "9".
-      S3 — range-ID fallback    : for any remaining non-numeric country key,
-           check the configured STEX/Voltx range IDs (capped at 3 digits to
-           avoid stripping area-code digits from longer ranges like "96601").
-    """
+    """Return display string for a number with or without country code prefix."""
     clean = re.sub(r'[^\d]', '', str(num))
     if cc_on:
         return f"+{clean}"
 
-    # ── S1: country key is itself a numeric dial code ─────────────────────────
-    cc = re.sub(r'[^\d]', '', str(country).split()[0]) if country else ""
+    flags_db = bot_settings.get("premium_flags", {})
+
+    # ── S1: resolve true dial code from country key (handles 'CA'->'1', '77'->'7', '966 1'->'966') ──
+    c_info = lookup_country_by_key(str(country or ""), flags_db) if country else None
+    cc = (c_info.get("dial") if c_info else "") or (re.sub(r'[^\d]', '', str(country).split()[0]) if country else "")
     if cc and clean.startswith(cc):
         return clean[len(cc):]
 
-    # ── S2: premium_flags as CC database ─────────────────────────────────────
-    # The flag dict keys ARE dial codes ("966", "971", "92", "44", …).
-    # Pick the longest key that is a prefix of the number — longest wins so
-    # "971" (UAE) beats a hypothetical single-digit match.
-    best_cc = ""
-    for flag_code in bot_settings.get("premium_flags", {}):
-        trial = re.sub(r'[^\d]', '', str(flag_code))
-        if trial and clean.startswith(trial) and len(trial) > len(best_cc):
-            best_cc = trial
-    if best_cc:
-        return clean[len(best_cc):]
+    # ── S2: accurate ITU-T + premium_flags prefix lookup ───────────────────────
+    det = detect_country_from_number(clean, flags_db)
+    if det and det.get("dial") and clean.startswith(det["dial"]):
+        return clean[len(det["dial"]):]
 
     # ── S3: range-ID fallback ─────────────────────────────────────────────────
-    # Ranges may be longer than the CC (e.g. "96601").  Cap at 3 digits so we
-    # never strip area-code digits; if the range itself is ≤3 digits use it whole.
     for cfg_key in ("voltx_services", "stex_services", "ivasms_services", "mknetwork_services"):
         for srv_countries in bot_settings.get(cfg_key, {}).values():
             for rng in srv_countries.get(country, []):
@@ -9033,39 +9189,125 @@ def _handle_message_inner(msg):
 
         elif state == "wait_for_txt" and "document" in msg:
             doc = msg["document"]
-            if not doc["file_name"].endswith(".txt"):
-                send_message(chat_id, render_body_text(f"{PEM['no']} Please upload a .txt file only."))
+            fname = doc.get("file_name") or "numbers.txt"
+            ok_ext, bad_ext = is_supported_upload_filename(fname)
+            if not ok_ext:
+                send_message(chat_id, render_body_text(
+                    f"{PEM['no']} Unsupported file type (<code>{html.escape(bad_ext)}</code>).\n\n"
+                    f"✅ Supported formats:\n"
+                    f"<code>.txt, .csv, .xlsx, .xls, .tsv, .json, .ods, .docx, .xml, .html, .vcf, .zip</code>"
+                ))
                 return
-            file_id = doc["file_id"]
-            file_info = requests.get(f"{BASE_URL}/getFile?file_id={file_id}").json()
-            file_path = file_info["result"]["file_path"]
-            file_content = requests.get(f"{FILE_URL}{file_path}").text
-            
-            temp_data[chat_id] = {"numbers": file_content.splitlines(), "filename": doc["file_name"]}
+            try:
+                file_id = doc["file_id"]
+                _sess = _get_session()
+                file_info = _sess.get(f"{BASE_URL}/getFile?file_id={file_id}", timeout=30).json()
+                file_path = file_info["result"]["file_path"]
+                file_bytes = _sess.get(f"{FILE_URL}{file_path}", timeout=60).content
+                parsed = extract_numbers_from_upload(fname, file_bytes, bot_settings.get("premium_flags", {}))
+            except Exception as _pe:
+                send_message(chat_id, render_body_text(f"{PEM['no']} Could not read file: <code>{html.escape(str(_pe))}</code>"))
+                return
+
+            extracted_nums = parsed["numbers"]
+            c_groups = parsed["country_groups"]
+            if not extracted_nums:
+                send_message(chat_id, render_body_text(
+                    f"{PEM['no']} <b>No valid phone numbers found</b> in <code>{html.escape(fname)}</code>.\n"
+                    f"Make sure the file contains international numbers with country code (e.g. <code>+393204228143</code> or <code>447781518228</code>)."
+                ))
+                return
+
+            temp_data[chat_id] = {
+                "numbers": extracted_nums,
+                "filename": fname,
+                "country_groups": c_groups,
+                "upload_meta": {
+                    "format": parsed["format"],
+                    "dups_in_file": parsed["dups_in_file"],
+                    "skipped_non_numbers": parsed["skipped_non_numbers"],
+                },
+            }
             user_states[chat_id] = "wait_for_service"
-            send_message(chat_id, render_body_text(f"{PEM['ok']} File received.\n\n📌 Enter the service name (e.g., WHATSAPP):"), reply_markup=get_cancel_kb())
+
+            # Build crisp extraction & country detection preview
+            extra_stats = []
+            if parsed["dups_in_file"]:
+                extra_stats.append(f"{parsed['dups_in_file']} duplicate(s) removed")
+            if parsed["skipped_non_numbers"]:
+                extra_stats.append(f"{parsed['skipped_non_numbers']} non-number row(s) ignored")
+            stats_line = f"\n🧹 Cleaned: <i>{', '.join(extra_stats)}</i>" if extra_stats else ""
+
+            if len(c_groups) == 1:
+                g0 = c_groups[0]
+                dial_txt = f" (+{g0['dial']})" if g0.get("dial") else ""
+                country_preview = f"\n🌍 Country: {g0['flag_html']} <b>{html.escape(g0['name'])}</b>{dial_txt}"
+            else:
+                lines_c = [
+                    f"  • {g['flag_html']} <b>{html.escape(g['name'])}</b>"
+                    + (f" (+{g['dial']})" if g.get("dial") else "")
+                    + f" — <code>{len(g['numbers'])}</code>"
+                    for g in c_groups[:10]
+                ]
+                if len(c_groups) > 10:
+                    lines_c.append(f"  • <i>...and {len(c_groups) - 10} more countries</i>")
+                country_preview = (
+                    f"\n🌍 <b>{len(c_groups)} Countries Auto-Detected</b> (will be grouped automatically):\n"
+                    + "\n".join(lines_c)
+                )
+
+            send_message(chat_id, render_body_text(
+                f"{PEM['ok']} <b>File Parsed ({parsed['format']})</b>\n"
+                f"📱 Valid Numbers: <b>{len(extracted_nums)}</b>"
+                f"{stats_line}{country_preview}\n\n"
+                f"📌 Enter the service name (e.g., WHATSAPP):"
+            ), reply_markup=get_cancel_kb())
             return
 
         elif state == "wait_for_service" and text:
             service = text.upper()
             temp_data[chat_id]["service"] = service
 
-            # Auto-detect country from uploaded numbers to check for existing batch
-            raw_nums = temp_data[chat_id].get("numbers", [])
-            auto_country_key = "UNKNOWN"
-            auto_country_name = "Unknown"
-            flags_db_up = bot_settings.get("premium_flags", {})
-            sorted_codes = sorted(flags_db_up.keys(), key=len, reverse=True)
-            for line in raw_nums:
-                first_num = line.strip().replace("+", "").replace(" ", "")
-                if first_num:
-                    for code in sorted_codes:
-                        if first_num.startswith(code):
-                            fd = flags_db_up[code]
-                            auto_country_key = code
-                            auto_country_name = fd.get("name", code)
-                            break
-                    break
+            c_groups = temp_data[chat_id].get("country_groups") or []
+            if len(c_groups) > 1:
+                # Multi-country upload: set primary key for default price reference, keep all groups
+                primary_g = c_groups[0]
+                temp_data[chat_id]["auto_country_key"] = primary_g["key"]
+                temp_data[chat_id]["auto_country_name"] = primary_g["name"]
+                user_states[chat_id] = "wait_for_otp_price"
+                default_rate = _get_batch_price(service, primary_g["key"])
+                price_kb = {"inline_keyboard": [
+                    [{"text": f"⏭ Skip (Default: {format_currency(default_rate)})", "callback_data": "skip_otp_price", "style": "success"}],
+                    [{"text": "Cancel", "icon_custom_emoji_id": "5267490665117275176", "callback_data": "cancel_state", "style": "danger"}]
+                ]}
+                send_message(chat_id, render_body_text(
+                    f"💰 <b>OTP Price for {service}</b> ({len(c_groups)} Countries)\n\n"
+                    f"Enter OTP reward per code for all {len(c_groups)} countries (e.g. <code>0.5</code>)\n"
+                    f"Enter <code>0</code> for no reward\n"
+                    f"Or tap <b>Skip</b> to use default rate (<b>{format_currency(default_rate)}</b>)"
+                ), reply_markup=price_kb)
+                return
+
+            # Single-country upload: use accurately detected country group (or majority vote fallback)
+            if len(c_groups) == 1:
+                auto_country_key = c_groups[0]["key"]
+                auto_country_name = c_groups[0]["name"]
+            else:
+                raw_nums = temp_data[chat_id].get("numbers", [])
+                flags_db_up = bot_settings.get("premium_flags", {})
+                votes = Counter()
+                info_by_key = {}
+                for line in raw_nums[:200]:
+                    det = detect_country_from_number(line, flags_db_up)
+                    if det:
+                        votes[det["key"]] += 1
+                        info_by_key[det["key"]] = det
+                if votes:
+                    auto_country_key = votes.most_common(1)[0][0]
+                    auto_country_name = info_by_key[auto_country_key]["name"]
+                else:
+                    auto_country_key = "UNKNOWN"
+                    auto_country_name = "Unknown"
             temp_data[chat_id]["auto_country_key"] = auto_country_key
             temp_data[chat_id]["auto_country_name"] = auto_country_name
 
@@ -9147,12 +9389,16 @@ def _handle_message_inner(msg):
                 return
             service     = temp_data[chat_id].get("service", "")
             country_key = temp_data[chat_id].get("auto_country_key", "")
+            c_groups    = temp_data[chat_id].get("country_groups") or []
             parsed_price = parse_currency_input(otp_price)
-            # Save per-batch so Venezuela 1 / Venezuela 2 keep independent rates
-            if country_key:
+            # Save per-batch so Venezuela 1 / Venezuela 2 and multi-country batches keep independent rates
+            if len(c_groups) > 1:
+                svc_map = bot_settings.setdefault("service_country_prices", {}).setdefault(service, {})
+                for grp in c_groups:
+                    if grp.get("key"):
+                        svc_map[grp["key"]] = parsed_price
+            elif country_key:
                 bot_settings.setdefault("service_country_prices", {}).setdefault(service, {})[country_key] = parsed_price
-            # Only use the service-level rate when there is no country key at all.
-            # (Writing it here made every other country of this service change too.)
             else:
                 bot_settings.setdefault("service_otp_prices", {})[service] = parsed_price
             save_db()
@@ -9161,21 +9407,49 @@ def _handle_message_inner(msg):
 
         elif state == "wait_for_upd_txt" and "document" in msg:
             doc = msg["document"]
-            if not doc["file_name"].endswith(".txt"):
-                send_message(chat_id, render_body_text(f"{PEM['no']} Please upload a .txt file only."))
+            fname = doc.get("file_name") or "numbers.txt"
+            ok_ext, bad_ext = is_supported_upload_filename(fname)
+            if not ok_ext:
+                send_message(chat_id, render_body_text(
+                    f"{PEM['no']} Unsupported file type (<code>{html.escape(bad_ext)}</code>).\n\n"
+                    f"✅ Supported formats:\n"
+                    f"<code>.txt, .csv, .xlsx, .xls, .tsv, .json, .ods, .docx, .xml, .html, .vcf, .zip</code>"
+                ))
                 return
-            file_id = doc["file_id"]
-            file_info = requests.get(f"{BASE_URL}/getFile?file_id={file_id}").json()
-            file_path = file_info["result"]["file_path"]
-            file_content = requests.get(f"{FILE_URL}{file_path}").text
+            try:
+                file_id = doc["file_id"]
+                _sess = _get_session()
+                file_info = _sess.get(f"{BASE_URL}/getFile?file_id={file_id}", timeout=30).json()
+                file_path = file_info["result"]["file_path"]
+                file_bytes = _sess.get(f"{FILE_URL}{file_path}", timeout=60).content
+                parsed = extract_numbers_from_upload(fname, file_bytes, bot_settings.get("premium_flags", {}))
+            except Exception as _pe:
+                send_message(chat_id, render_body_text(f"{PEM['no']} Could not read file: <code>{html.escape(str(_pe))}</code>"))
+                return
+
+            extracted_nums = parsed["numbers"]
+            if not extracted_nums:
+                send_message(chat_id, render_body_text(
+                    f"{PEM['no']} <b>No valid phone numbers found</b> in <code>{html.escape(fname)}</code>.\n"
+                    f"Make sure the file contains international numbers with country code."
+                ))
+                return
 
             td = temp_data.get(chat_id, {})
-            td["numbers"] = file_content.splitlines()
-            td["filename"] = doc["file_name"]
+            td["numbers"] = extracted_nums
+            td["filename"] = fname
             temp_data[chat_id] = td
             service = td.get("upd_service", "")
             country = td.get("upd_country", "")
-            default_rate = bot_settings.get("service_otp_prices", {}).get(service, bot_settings.get("otp_reward", 0.1))
+            default_rate = _get_batch_price(service, country)
+
+            c_groups = parsed["country_groups"]
+            det_note = ""
+            if c_groups:
+                top_g = c_groups[0]
+                det_note = f"\n🌍 Detected: {top_g['flag_html']} <b>{html.escape(top_g['name'])}</b> ({len(top_g['numbers'])})"
+                if len(c_groups) > 1:
+                    det_note += f" <i>+ {len(c_groups) - 1} other country(ies)</i>"
 
             # Check if batch already exists — offer suffix option
             existing_bid = _fs_batch_id(service, country)
@@ -9188,7 +9462,7 @@ def _handle_message_inner(msg):
                     [{"text": "Cancel", "icon_custom_emoji_id": "5267490665117275176", "callback_data": "cancel_state", "style": "danger"}]
                 ]}
                 send_message(chat_id, render_body_text(
-                    f"✅ File received!\n\n"
+                    f"✅ <b>File Parsed ({parsed['format']})</b> — <b>{len(extracted_nums)}</b> valid numbers!{det_note}\n\n"
                     f"⚠️ <b>{service} | {country_name}</b> already has <b>{existing_count}</b> numbers in stock!\n\n"
                     f"Enter a suffix to create a <b>separate batch</b> (e.g. <code>1</code>, <code>2</code>, <code>3</code>)\n"
                     f"Users will see: <b>{country_name} 1</b>\n\n"
@@ -9202,7 +9476,8 @@ def _handle_message_inner(msg):
                 [{"text": "Cancel", "icon_custom_emoji_id": "5267490665117275176", "callback_data": "cancel_state", "style": "danger"}]
             ]}
             send_message(chat_id, render_body_text(
-                f"{PEM['ok']} File received.\n\n💰 <b>OTP Price for {service}</b>\n\n"
+                f"{PEM['ok']} <b>File Parsed ({parsed['format']})</b> — <b>{len(extracted_nums)}</b> valid numbers!{det_note}\n\n"
+                f"💰 <b>OTP Price for {service}</b>\n\n"
                 f"Enter OTP reward per code for this batch (e.g. <code>0.5</code>)\n"
                 f"Enter <code>0</code> for no reward\n"
                 f"Or tap <b>Skip</b> to use current rate (<b>{format_currency(default_rate)}</b>)"
@@ -10665,22 +10940,16 @@ def handle_callback(call):
     _tl.cb_answered = False
     cid = call.get("id")
     cb_data = str(call.get("data") or "")
-    # Immediately clear Telegram's loading spinner in background for pure-navigation clicks
+    # Immediately clear Telegram's loading spinner in background on warm keep-alive pool
     if cid and (cb_data in _FAST_ACK_EXACT or cb_data.startswith(_FAST_ACK_PREFIXES)):
         _tl.cb_answered = True
-        threading.Thread(
-            target=lambda _c=cid: api_call("answerCallbackQuery", {"callback_query_id": _c}, _retry=1, _timeout=4),
-            daemon=True,
-        ).start()
+        _bg_tg_submit(api_call, "answerCallbackQuery", {"callback_query_id": cid}, 1, 4)
     try:
         _handle_callback_inner(call)
     finally:
         if not getattr(_tl, "cb_answered", False):
             if cid and cid != "internal":
-                threading.Thread(
-                    target=lambda _c=cid: api_call("answerCallbackQuery", {"callback_query_id": _c}, _retry=1, _timeout=4),
-                    daemon=True,
-                ).start()
+                _bg_tg_submit(api_call, "answerCallbackQuery", {"callback_query_id": cid}, 1, 4)
 
 def _handle_callback_inner(call):
     global total_assigned_stats, voltx_assigned_numbers, stex_assigned_numbers, ivasms_assigned_numbers, mknetwork_assigned_numbers
@@ -11685,7 +11954,12 @@ def _handle_callback_inner(call):
 
     elif data == "upload_num":
         user_states[chat_id] = "wait_for_txt"
-        edit_message(chat_id, msg_id, render_body_text("📂 Please upload the numbers in a <b>.txt</b> file."), reply_markup={"inline_keyboard": [[{"text": "Back", "icon_custom_emoji_id": "5267490665117275176", "callback_data": "back_to_admin", "style": "danger"}]]})
+        edit_message(chat_id, msg_id, render_body_text(
+            "📂 <b>Upload Numbers File</b>\n\n"
+            "✅ Supported formats:\n"
+            "<code>.txt, .csv, .xlsx, .xls, .tsv, .json, .ods, .docx, .xml, .html, .vcf, .zip</code>\n\n"
+            "🔎 Only valid phone numbers are extracted automatically, and each country is auto-detected!"
+        ), reply_markup={"inline_keyboard": [[{"text": "Back", "icon_custom_emoji_id": "5267490665117275176", "callback_data": "back_to_admin", "style": "danger"}]]})
 
     elif data == "delete_files":
         kb = []
@@ -11821,15 +12095,15 @@ def _handle_callback_inner(call):
         flags_db = bot_settings.get("premium_flags", {})
         kb = []
         for c in countries:
+            display_name, _ = _flag_display(c)
+            base_c = c.split(" ")[0]
             emoji_id = "5780471598922337683"
-            display_name = c
             for flag_code, flag_data in flags_db.items():
                 iso = flag_data.get("iso", "").upper()
                 name = flag_data.get("name", "").upper()
-                if c == flag_code or _country_code_matches(c, iso, name):
+                if c == flag_code or _country_code_matches(c, iso, name) or base_c == flag_code or _country_code_matches(base_c, iso, name):
                     if "id" in flag_data:
                         emoji_id = flag_data["id"]
-                        display_name = flag_data.get("name", c)
                         break
             c_count = sum(len(b["numbers"]) for b in number_batches.values() if b.get("service") == service and b.get("country") == c)
             kb.append([{"text": f"{display_name} ({c_count})", "icon_custom_emoji_id": emoji_id, "callback_data": f"dlu_go_{service}||{c}", "style": "success"}])
@@ -11944,15 +12218,15 @@ def _handle_callback_inner(call):
         kb = []
         for c in all_countries:
             # Resolve country display name and emoji
+            display_name, _ = _flag_display(c)
+            base_c = c.split(" ")[0]
             flag_emoji_id = "5780471598922337683"
-            display_name = c
             for flag_code, flag_data in flags_db.items():
                 iso = flag_data.get("iso", "").upper()
                 name = flag_data.get("name", "").upper()
-                if c == flag_code or _country_code_matches(c, iso, name):
+                if c == flag_code or _country_code_matches(c, iso, name) or base_c == flag_code or _country_code_matches(base_c, iso, name):
                     if "id" in flag_data:
                         flag_emoji_id = flag_data["id"]
-                    display_name = flag_data.get("name", c)
                     break
 
             # Stock count for this country
@@ -12149,15 +12423,15 @@ def _handle_callback_inner(call):
         flags_db = bot_settings.get("premium_flags", {})
         kb = []
         for c in countries:
+            display_name, _ = _flag_display(c)
+            base_c = c.split(" ")[0]
             emoji_id = "5780471598922337683"
-            display_name = c
             for flag_code, flag_data in flags_db.items():
                 iso = flag_data.get("iso", "").upper()
                 name = flag_data.get("name", "").upper()
-                if c == flag_code or _country_code_matches(c, iso, name):
+                if c == flag_code or _country_code_matches(c, iso, name) or base_c == flag_code or _country_code_matches(base_c, iso, name):
                     if "id" in flag_data:
                         emoji_id = flag_data["id"]
-                        display_name = flag_data.get("name", c)
                         break
             kb.append([{"text": display_name, "icon_custom_emoji_id": emoji_id, "callback_data": f"upd_cty_{service}||{c}", "style": "success"}])
         kb.append([{"text": "Back", "icon_custom_emoji_id": "5267490665117275176", "callback_data": "update_num", "style": "danger"}])
@@ -12172,8 +12446,9 @@ def _handle_callback_inner(call):
         country_name, flag_html = _flag_display(country)
         edit_message(chat_id, msg_id, render_body_text(
             f"{PEM['pin']} <b>{service}</b> / {flag_html} <b>{country_name}</b>\n\n"
-            f"📂 Please upload the numbers in a <b>.txt</b> file.\n"
-            f"Duplicate numbers already in stock will be skipped automatically."
+            f"📂 Upload your numbers file.\n"
+            f"✅ Supported: <code>.txt, .csv, .xlsx, .xls, .tsv, .json, .ods, .docx, .xml, .html, .vcf, .zip</code>\n"
+            f"🔎 Only valid numbers are extracted &amp; duplicates already in stock are skipped automatically."
         ), reply_markup={"inline_keyboard": [[{"text": "Back", "icon_custom_emoji_id": "5267490665117275176", "callback_data": "update_num", "style": "danger"}]]})
         answer_callback(call["id"])
 
@@ -13972,11 +14247,11 @@ def _handle_callback_inner(call):
 
         user_cooldowns[chat_id] = now
 
-        # Immediately clear Telegram's loading spinner in background so UI feels instant
+        # Immediately clear Telegram's loading spinner on warm keep-alive pool so UI feels instant
         _cb_id_fast = call.get("id")
         if _cb_id_fast and _cb_id_fast != "internal":
             _tl.cb_answered = True
-            threading.Thread(target=lambda cid=_cb_id_fast: api_call("answerCallbackQuery", {"callback_query_id": cid}, _retry=1, _timeout=5), daemon=True).start()
+            _bg_tg_submit(api_call, "answerCallbackQuery", {"callback_query_id": _cb_id_fast}, 1, 4)
 
         parts = data.split("_", 3)
         service = parts[2] if len(parts) > 2 else ""
@@ -14228,14 +14503,18 @@ def _handle_callback_inner(call):
 
         expire_previous_number(chat_id, current_msg_id=msg_id)
         _evict_number_from_other_sessions(fetched_nums, chat_id)
+        # Register active session immediately before Telegram edit so instant OTPs always find owner
+        user_active_sessions[chat_id] = {"msg_id": msg_id, "nums": fetched_nums, "service": service, "country": country, "cc_on": _cc_pref, "assigned_at": time.time(), **({"api_source": _used_api_source} if _used_api_source else {})}
         try:
-            edit_message(chat_id, msg_id, header_txt, reply_markup={"inline_keyboard": kb})
-            user_active_sessions[chat_id] = {"msg_id": msg_id, "nums": fetched_nums, "service": service, "country": country, "cc_on": _cc_pref, "assigned_at": time.time(), **({"api_source": _used_api_source} if _used_api_source else {})}
-        except:
+            _em_res = edit_message(chat_id, msg_id, header_txt, reply_markup={"inline_keyboard": kb})
+            if _em_res and "result" in _em_res and isinstance(_em_res["result"], dict) and _em_res["result"].get("message_id"):
+                user_active_sessions[chat_id]["msg_id"] = _em_res["result"]["message_id"]
+        except Exception:
             num_msg_res = send_message(chat_id, header_txt, reply_markup={"inline_keyboard": kb})
             if num_msg_res and "result" in num_msg_res:
-                user_active_sessions[chat_id] = {"msg_id": num_msg_res["result"]["message_id"], "nums": fetched_nums, "service": service, "country": country, "cc_on": _cc_pref, "assigned_at": time.time(), **({"api_source": _used_api_source} if _used_api_source else {})}
-        threading.Thread(target=at_log_number, args=(chat_id, fetched_nums, service, country), daemon=True).start()
+                user_active_sessions[chat_id]["msg_id"] = num_msg_res["result"]["message_id"]
+        save_db()
+        _bg_tg_submit(at_log_number, chat_id, fetched_nums, service, country)
 
     elif data.startswith("ouinfo_"):
         if not is_admin(call["from"]["id"]):
@@ -14379,7 +14658,7 @@ def voltx_sms_listener():
             for api_key in voltx_keys:
                 try:
                     headers  = {"mauthapi": api_key}
-                    res      = requests.get(f"{VOLTX_BASE_URL}/success-otp", headers=headers, timeout=10)
+                    res      = _get_session().get(f"{VOLTX_BASE_URL}/success-otp", headers=headers, timeout=10)
                     resp_data = res.json()
 
                     if (resp_data.get("meta", {}).get("code") == 200
@@ -14553,7 +14832,7 @@ def stex_sms_listener():
             for api_key in stex_keys:
                 try:
                     headers  = {"mauthapi": api_key}
-                    res      = requests.get(f"{STEX_BASE_URL}/success-otp", headers=headers, timeout=10)
+                    res      = _get_session().get(f"{STEX_BASE_URL}/success-otp", headers=headers, timeout=10)
                     resp_data = res.json()
 
                     if (resp_data.get("meta", {}).get("code") == 200
@@ -16289,7 +16568,7 @@ def main():
             while True:
                 time.sleep(540)  # every 9 minutes
                 try:
-                    requests.get(f"{_render_ext_url}/health", timeout=8)
+                    _get_session().get(f"{_render_ext_url}/health", timeout=8)
                 except Exception:
                     pass
         threading.Thread(target=_render_keepalive_loop, daemon=True, name="render-keepalive").start()
