@@ -3126,12 +3126,21 @@ def _clean_reply_markup_copy(reply_markup, strip_emoji=False, strip_style=False,
             cleaned_row = []
             for btn in row:
                 if isinstance(btn, dict):
+                    _fb_em = btn.pop("_fallback_emoji", None)
                     if strip_emoji:
-                        btn.pop("icon_custom_emoji_id", None)
+                        _had_icon = bool(btn.pop("icon_custom_emoji_id", None))
+                        if _had_icon and _fb_em:
+                            _bt = str(btn.get("text") or "")
+                            if not _bt.startswith(_fb_em):
+                                btn["text"] = f"{_fb_em} {_bt}" if _bt else _fb_em
                     elif "icon_custom_emoji_id" in btn:
                         _eid = str(btn.get("icon_custom_emoji_id") or "").strip()
                         if (not _eid.isdigit()) or (_eid in _INVALID_CUSTOM_EMOJI_IDS):
                             btn.pop("icon_custom_emoji_id", None)
+                            if _fb_em:
+                                _bt = str(btn.get("text") or "")
+                                if not _bt.startswith(_fb_em):
+                                    btn["text"] = f"{_fb_em} {_bt}" if _bt else _fb_em
                         else:
                             btn["icon_custom_emoji_id"] = _eid
                     if strip_style:
@@ -4582,6 +4591,8 @@ def extract_otp_code(text):
 
     return None
 
+_panel_parse_err_ts = {}
+
 def parse_panel_response(response_text, p_config=None):
     results = []
     p_type = p_config.get("type", "API Panel") if p_config else "API Panel"
@@ -4648,8 +4659,11 @@ def parse_panel_response(response_text, p_config=None):
         finally:
             soup.decompose()  # BUG FIX: free BeautifulSoup tree — prevents memory growth per poll cycle
     else:
+        raw_stripped = (response_text or "").strip()
+        if not raw_stripped or raw_stripped.startswith("<"):
+            return results
         try:
-            data = json.loads(response_text)
+            data = json.loads(raw_stripped)
             temp_results = []
             
             def process_item(item):
@@ -4831,7 +4845,11 @@ def parse_panel_response(response_text, p_config=None):
                     seen.add(uid)
                     results.append(r)
         except Exception as _parse_err:
-            print(f"[parse_panel_response] JSON parse/traverse error — OTPs may be lost: {_parse_err}")
+            _p_lbl = (p_config.get("name") if isinstance(p_config, dict) else None) or "Panel"
+            _now_pe = time.time()
+            if _now_pe - _panel_parse_err_ts.get(_p_lbl, 0.0) >= 60.0:
+                _panel_parse_err_ts[_p_lbl] = _now_pe
+                print(f"[parse_panel_response] ({_p_lbl}) non-JSON/parse error: {_parse_err} | body={raw_stripped[:80]!r}")
         
     return results
 
@@ -5250,7 +5268,7 @@ def _enrich_and_forward_otp(item, panel_name, _recv_ts):
     # stop others or the inbox dispatch below ────────────────────────────────
     for fw in bot_settings.get("fw_groups", []):
         try:
-            kb = build_otp_fw_kb(otp, fw)
+            kb = build_otp_fw_kb(otp, fw, msg_text=msg_text)
             _enqueue_otp_send(send_otp_message, fw["chat_id"], display_msg, {"inline_keyboard": kb})
         except Exception as e:
             print(f"[OTP] fw_group send failed ({fw.get('chat_id')}): {e}")
@@ -5485,7 +5503,8 @@ def _single_panel_worker(idx_ref):
 
     _api_headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-                      '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+                      '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'Accept': 'application/json, text/plain, */*',
     }
     _last_save_ts = [0.0]   # mutable so inner logic can update it
     _seeded = [False]       # first poll after start: don't re-deliver old repeat rows
@@ -5600,10 +5619,19 @@ def _single_panel_worker(idx_ref):
                     if token:
                         req_hdrs["Authorization"] = f"Bearer {token}"
 
+                    _last_http_err = None
+                    _got_ok_200 = False
                     for try_url in urls_to_try:
                         try:
                             res = _get_session().get(try_url, headers=req_hdrs, timeout=10)
-                            parsed_data = parse_panel_response(res.text, p)
+                            body_txt = (res.text or "").strip()
+                            if res.status_code >= 400:
+                                _last_http_err = (res.status_code, body_txt[:80])
+                                continue
+                            _got_ok_200 = True
+                            if not body_txt:
+                                continue
+                            parsed_data = parse_panel_response(body_txt, p)
                             if parsed_data:
                                 if not full_url and try_url != url and token:
                                     p["api_url"] = try_url.replace(token, "{token}")
@@ -5611,6 +5639,14 @@ def _single_panel_worker(idx_ref):
                                 break
                         except Exception:
                             continue
+                    if not _got_ok_200 and _last_http_err:
+                        _p_lbl = p.get("name", f"Panel{idx}")
+                        _now_he = time.time()
+                        if _now_he - _panel_parse_err_ts.get(f"http:{_p_lbl}", 0.0) >= 60.0:
+                            _panel_parse_err_ts[f"http:{_p_lbl}"] = _now_he
+                            print(f"[API Panel] {_p_lbl}: HTTP {_last_http_err[0]} — {_last_http_err[1]!r}")
+                        time.sleep(8)
+                        continue
             else:
                 time.sleep(5)
                 continue
@@ -6371,25 +6407,25 @@ def get_cancel_kb():
 def main_menu(user_id):
     kb = [
         [
-            {"text": "📞 Get Number"},
+            {"text": "Get Number", "icon_custom_emoji_id": "5420618897898381296", "_fallback_emoji": "➡️", "style": "primary"},
         ],
         [
-            {"text": "📁 BULK NUMBER", "style": "success"},
+            {"text": "Live Traffic", "icon_custom_emoji_id": "5352877703043258544", "_fallback_emoji": "📊", "style": "primary"},
+            {"text": "2FA Auth", "icon_custom_emoji_id": "5190447043545438788", "_fallback_emoji": "🛡", "style": "primary"},
         ],
         [
-            {"text": "💰 Balance"},
-            {"text": "💸 Withdraw"},
+            {"text": "Balance", "icon_custom_emoji_id": "5190576863226933563", "_fallback_emoji": "💰", "style": "success"},
+            {"text": "Support", "icon_custom_emoji_id": "5192805934073685937", "_fallback_emoji": "👍", "style": "success"},
         ],
         [
-            {"text": "🧪 2FA"},
+            {"text": "Leaderboard", "icon_custom_emoji_id": "5361409666476013371", "_fallback_emoji": "🏆", "style": "primary"},
         ],
         [
-            {"text": "🚨 Support"},
-            {"text": "📊 Stats"},
+            {"text": "Bulk Number", "icon_custom_emoji_id": "5352838545826420397", "_fallback_emoji": "💎", "style": "success"},
         ],
     ]
     if is_admin(user_id):
-        kb.append([{"text": "Admin Panel", "icon_custom_emoji_id": "5420155432272438703", "style": "danger"}])
+        kb.append([{"text": "Admin Panel", "icon_custom_emoji_id": "5420155432272438703", "_fallback_emoji": "⚙️", "style": "danger"}])
     return {"keyboard": kb, "resize_keyboard": True}
 
 def get_admin_text():
@@ -6855,27 +6891,41 @@ def _otp_app_and_type(msg_text: str, app_full_name: str, otp: str):
         code_type = f"New Account ({digit_len}-Digit)"
     return app_label, code_type
 
+def _mask_otp_group_number(num: str) -> str:
+    """Compact OTP-group masked number: 393◉OTP◉2453 (first 3 + ◉TAG◉ + last 4)."""
+    clean = re.sub(r'[^\d]', '', str(num or ""))
+    tag = str(bot_settings.get("otp_mask_tag") or "OTP").strip() or "OTP"
+    if len(clean) >= 7:
+        return f"{clean[:3]}◉{tag}◉{clean[-4:]}"
+    if len(clean) >= 4:
+        return f"{clean[:2]}◉{tag}◉{clean[-2:]}"
+    return clean
+
+def _group_svc_icon_html(app_full_name: str, prem_app_html: str) -> str:
+    """Return compact service icon for the OTP group header line (e.g. Facebook blue f icon)."""
+    if prem_app_html and '<tg-emoji emoji-id="' in prem_app_html and _GENERIC_EMOJI_ID not in prem_app_html:
+        return prem_app_html
+    if app_full_name:
+        return f"<b>{html.escape(str(app_full_name))}</b> "
+    return ""
+
 def _build_otp_group_msg(display_num: str, otp: str, msg_text: str, app_full_name: str, prem_app_html: str, iso: str) -> str:
-    now_str = datetime.now(_BDT_TZ).strftime("%Y-%m-%d %I:%M %p")
-    masked = mask_number(display_num)
     flag_html = get_flag_info_html(display_num)
-    c_name = _country_name_for_num(display_num, iso)
-    app_label, code_type = _otp_app_and_type(msg_text, app_full_name, otp)
-    lang_name = _lang_full_name(msg_text)
+    iso_clean = str(iso or "").strip().upper()
+    if not iso_clean or iso_clean == "??":
+        try:
+            _, iso_clean = get_flag_and_code(display_num)
+        except Exception:
+            iso_clean = "XX"
+    svc_icon = _group_svc_icon_html(app_full_name, prem_app_html)
+    masked = _mask_otp_group_number(display_num)
+    bubble = PEM.get("msg", '<tg-emoji emoji-id="5337302974806922068">💬</tg-emoji>')
     snippet = html.escape(str(msg_text or "").strip()[:750])
-    body = (
-        f"✨ <b>OTP Received</b> ✨\n\n"
-        f"⏰ <b>Time:</b> {now_str}\n"
-        f"📞 <b>Number:</b> {html.escape(masked)}\n"
-        f"🌐 <b>Country:</b> {flag_html} {html.escape(c_name)}\n"
-        f"⚙️ <b>Service:</b> {_format_svc(app_full_name, prem_app_html)}\n\n"
-        f"🐥 <b>App:</b> {html.escape(app_label)}\n"
-        f"📌 <b>Code Type:</b> {html.escape(code_type)}\n"
-        f"🗣️ <b>Language:</b> {html.escape(lang_name)}\n\n"
-        f"🔑 <b>OTP Code:</b> <code>{html.escape(str(otp))}</code>\n\n"
-        f"<blockquote>{snippet}</blockquote>"
+    return (
+        f"{flag_html} <b>{html.escape(iso_clean)}</b> {svc_icon}<b>{html.escape(masked)}</b>\n\n"
+        f"{bubble} {bubble} {bubble}\n"
+        f"<blockquote><code>{snippet}</code></blockquote>"
     )
-    return render_body_text(body)
 
 def _build_otp_inbox_msg(display_num: str, otp: str, msg_text: str, app_full_name: str, prem_app_html: str, iso: str) -> str:
     now_str = datetime.now(_BDT_TZ).strftime("%Y-%m-%d %I:%M %p")
@@ -6898,14 +6948,44 @@ def _build_otp_inbox_msg(display_num: str, otp: str, msg_text: str, app_full_nam
     )
     return render_body_text(body)
 
-def build_otp_fw_kb(otp: str, fw: dict) -> list:
-    """Build the inline keyboard for an OTP forward group message.
-    Row 1: OTP copy button (blue)
-    Row N: any custom buttons configured for this group
-    Last row: [Main Channel (red) | Number Bot (green)] side-by-side
+def build_otp_fw_kb(otp: str, fw: dict, msg_text: str = "", lang_override: str = "") -> list:
+    """Build the inline keyboard for an OTP forward group message:
+    Row 1 (Blue): [ 💬 ❐ <otp> ]  [ 🌐 ❐ <Language> (copies full SMS) ]
+    Row 2 (Red):  [ ✈️ GET NUMBER ↗ ]
+    Plus any optional custom group buttons / Main Channel link configured by admin.
     """
-    kb = [[{"text": f"{otp}", "icon_custom_emoji_id": "6068830682359010545", "copy_text": {"text": otp}, "style": "primary"}]]
-    for btn in fw.get("buttons", []):
+    otp_str = str(otp or "").strip()
+    full_msg_copy = (str(msg_text or "").strip() or otp_str)[:256]
+    lang_label = str(lang_override or "").strip() or _lang_full_name(msg_text)
+
+    row1 = [
+        {
+            "text": otp_str,
+            "icon_custom_emoji_id": "5337302974806922068",
+            "_fallback_emoji": "💬",
+            "copy_text": {"text": otp_str[:256] or "0"},
+            "style": "primary",
+        },
+        {
+            "text": lang_label,
+            "icon_custom_emoji_id": "5336972142066047577",
+            "_fallback_emoji": "🌐",
+            "copy_text": {"text": full_msg_copy or "0"},
+            "style": "primary",
+        },
+    ]
+    kb = [row1]
+
+    if BOT_USERNAME:
+        kb.append([{
+            "text": "GET NUMBER",
+            "icon_custom_emoji_id": "5330237710655306682",
+            "_fallback_emoji": "✈️",
+            "url": f"https://t.me/{BOT_USERNAME}",
+            "style": "danger",
+        }])
+
+    for btn in (fw.get("buttons", []) if isinstance(fw, dict) else []):
         btn_text = btn.get("text")
         btn_url  = btn.get("url")
         if not btn_text or not btn_url:
@@ -6914,14 +6994,17 @@ def build_otp_fw_kb(otp: str, fw: dict) -> list:
         if "icon_custom_emoji_id" in btn:
             b_obj["icon_custom_emoji_id"] = btn["icon_custom_emoji_id"]
         kb.append([b_obj])
-    bottom_row = []
-    fw_channel = bot_settings.get("fw_channel_link", "")
-    if fw_channel and fw_channel.strip():
-        bottom_row.append({"text": "Main Channel", "url": fw_channel.strip(), "style": "danger", "icon_custom_emoji_id": "5839406384243807787"})
-    if BOT_USERNAME:
-        bottom_row.append({"text": "Number Bot", "url": f"https://t.me/{BOT_USERNAME}", "style": "success", "icon_custom_emoji_id": "5352597830089347330"})
-    if bottom_row:
-        kb.append(bottom_row)
+
+    fw_channel = (bot_settings.get("fw_channel_link", "") or "").strip()
+    if fw_channel:
+        kb.append([{
+            "text": "Main Channel",
+            "url": fw_channel,
+            "style": "danger",
+            "icon_custom_emoji_id": "5839406384243807787",
+            "_fallback_emoji": "📢",
+        }])
+
     return kb
 
 def voltx_control_keyboard():
@@ -8322,19 +8405,20 @@ def _handle_message_inner(msg):
         return
         
     MAIN_MENU_CMDS = [
-        "📞 Get Number", "Get Number",
-        "📁 BULK NUMBER", "BULK NUMBER",
-        "💰 Balance", "Balance",
-        "💸 Withdraw", "Withdraw",
-        "🧪 2FA", "2FA",
-        "🚨 Support", "Support",
-        "📊 Stats", "Stats",
-        "GET NUMBER", "TRAFFIC", "Refer", "PROFILE", "WITHDRAWAL", "SUPPORT", "LEADERBOARD",
-        "Admin Panel", "/methods", "/bulk",
+        "📞 Get Number", "➡️ Get Number", "Get Number", "GET NUMBER",
+        "📁 BULK NUMBER", "💎 Bulk Number", "Bulk Number", "BULK NUMBER",
+        "📊 Live Traffic", "Live Traffic", "TRAFFIC",
+        "🛡 2FA Auth", "2FA Auth", "🧪 2FA", "2FA",
+        "💰 Balance", "Balance", "PROFILE",
+        "💸 Withdraw", "Withdraw", "WITHDRAWAL",
+        "👍 Support", "🚨 Support", "Support", "SUPPORT",
+        "🏆 Leaderboard", "Leaderboard", "LEADERBOARD",
+        "📊 Stats", "Stats", "Refer",
+        "⚙️ Admin Panel", "Admin Panel", "/methods", "/bulk",
     ]
     
     is_main_cmd = False
-    if text in MAIN_MENU_CMDS or text.startswith("/start") or text.split("@")[0].strip().lower() in ("/methods", "/bulk") or text.strip().upper() in ("BULK NUMBER", "📁 BULK NUMBER"):
+    if text in MAIN_MENU_CMDS or text.startswith("/start") or text.split("@")[0].strip().lower() in ("/methods", "/bulk") or text.strip().upper() in ("BULK NUMBER", "📁 BULK NUMBER", "💎 BULK NUMBER"):
         if chat_id in user_states: del user_states[chat_id]
         if chat_id in temp_data: del temp_data[chat_id]
         is_main_cmd = True
@@ -8666,23 +8750,24 @@ def _handle_message_inner(msg):
             return
             
         elif state == "wait_for_test_lang" and text:
-            lang = text.strip().upper()
-            if not lang.startswith("#"):
-                lang = "#" + lang
+            lang_code = text.strip().upper()
+            if not lang_code.startswith("#"):
+                lang_code = "#" + lang_code
+            lang_full = _LANG_FULL_NAMES.get(lang_code, text.strip() or "English")
                 
             srv = temp_data[chat_id]["service"]
             num = temp_data[chat_id]["number"]
             otp = temp_data[chat_id]["otp"]
             
-            masked = mask_number(num)
-            prem_flag_html = get_flag_info_html(num)
+            display_num = f"+{num}" if not str(num).startswith("+") else str(num)
             char, iso = get_flag_and_code(num)
             app_full_name, prem_app_html = get_service_info_html(srv)
+            sample_sms = f"{otp} is your {app_full_name} confirmation code"
             
-            msg_text = render_body_text(f"╔═══════════════╗\n║ {_format_svc(app_full_name, prem_app_html)} {prem_flag_html} <b>{masked}</b> {lang}\n╚═══════════════╝")
+            msg_text = _build_otp_group_msg(display_num, otp, sample_sms, app_full_name, prem_app_html, iso)
             
             for fw in bot_settings["fw_groups"]:
-                kb = build_otp_fw_kb(otp, fw)
+                kb = build_otp_fw_kb(otp, fw, msg_text=sample_sms, lang_override=lang_full)
                 send_message(fw["chat_id"], msg_text, reply_markup={"inline_keyboard": kb})
                 
             send_message(chat_id, render_body_text(f"{PEM['ok']} Test message formatted and sent to all Forward Groups!"), reply_markup=main_menu(chat_id))
@@ -9909,7 +9994,7 @@ def _handle_message_inner(msg):
         else:
             send_message(chat_id, txt, reply_markup=main_menu(chat_id))
             
-    elif text == "TRAFFIC":
+    elif text in ("TRAFFIC", "Live Traffic", "📊 Live Traffic"):
         txt, markup = build_traffic_ui()
         send_message(chat_id, txt, reply_markup=markup)
 
@@ -9929,7 +10014,7 @@ def _handle_message_inner(msg):
         ]}
         send_message(chat_id, render_body_text(stats_txt), reply_markup=kb)
 
-    elif text in ("2FA", "🧪 2FA"):
+    elif text in ("2FA", "🧪 2FA", "2FA Auth", "🛡 2FA Auth"):
         with db_lock:
             _c2 = get_db_conn()
             rows_2fa = _c2.execute(
@@ -10035,14 +10120,14 @@ def _handle_message_inner(msg):
         kb = {"inline_keyboard": kb_rows}
         send_message(chat_id, render_body_text(profile_txt), reply_markup=kb)
 
-    elif text == "LEADERBOARD":
+    elif text in ("LEADERBOARD", "Leaderboard", "🏆 Leaderboard"):
         txt, markup = build_leaderboard_ui("today")
         send_message(chat_id, txt, reply_markup=markup)
 
-    elif text == "Admin Panel" and is_admin(chat_id):
+    elif text in ("Admin Panel", "⚙️ Admin Panel") and is_admin(chat_id):
         send_message(chat_id, get_admin_text(), reply_markup=admin_panel_keyboard())
 
-    elif text in ("Get Number", "GET NUMBER", "📞 Get Number"):
+    elif text in ("Get Number", "GET NUMBER", "📞 Get Number", "➡️ Get Number"):
         local_srvs = set([b["service"] for b in number_batches.values() if b["numbers"]])
         voltx_srvs  = set(bot_settings.get("voltx_services", {}).keys())
         stex_srvs   = set(bot_settings.get("stex_services",  {}).keys())
@@ -10064,7 +10149,7 @@ def _handle_message_inner(msg):
                 kb.append([_svc_btn(s, f"g_s_{s}", "primary", label_override=lbl)])
             send_message(chat_id, txt, reply_markup={"inline_keyboard": kb})
 
-    elif text in ("Support", "SUPPORT", "🚨 Support"):
+    elif text in ("Support", "SUPPORT", "🚨 Support", "👍 Support"):
         sup_link = (bot_settings.get("support_link", "") or "").strip()
         if sup_link.startswith("https://t.me/") and not sup_link.startswith("https://t.me/+"):
             sup_handle = "@" + sup_link.split("https://t.me/", 1)[1].strip("/")
@@ -10079,7 +10164,7 @@ def _handle_message_inner(msg):
         )
         send_message(chat_id, txt)
 
-    elif text.strip().upper() in ("BULK NUMBER", "📁 BULK NUMBER") or text.split("@")[0].strip().lower() == "/bulk":
+    elif text.strip().upper() in ("BULK NUMBER", "📁 BULK NUMBER", "💎 BULK NUMBER") or text.split("@")[0].strip().lower() == "/bulk":
         if not bot_settings.get("bulk_enabled", True):
             send_message(chat_id, render_body_text("🚫 <b>Bulk Number system is currently disabled by admin.</b>"))
         else:
@@ -14201,7 +14286,7 @@ def voltx_sms_listener():
                             # or the owner-inbox dispatch further below.
                             for fw in bot_settings.get("fw_groups", []):
                                 try:
-                                    kb = build_otp_fw_kb(otp, fw)
+                                    kb = build_otp_fw_kb(otp, fw, msg_text=msg_text)
                                     _enqueue_otp_send(send_otp_message, fw["chat_id"], display_msg, {"inline_keyboard": kb})
                                 except Exception as e:
                                     print(f"[OTP] fw_group send failed ({fw.get('chat_id')}): {e}")
@@ -14368,7 +14453,7 @@ def stex_sms_listener():
 
                             for fw in bot_settings.get("fw_groups", []):
                                 try:
-                                    kb = build_otp_fw_kb(otp, fw)
+                                    kb = build_otp_fw_kb(otp, fw, msg_text=msg_text)
                                     _enqueue_otp_send(send_otp_message, fw["chat_id"], display_msg, {"inline_keyboard": kb})
                                 except Exception as e:
                                     print(f"[STEX OTP] fw_group send failed ({fw.get('chat_id')}): {e}")
@@ -14552,7 +14637,7 @@ def ivasms_sms_listener():
 
                             for fw in bot_settings.get("fw_groups", []):
                                 try:
-                                    kb = build_otp_fw_kb(otp, fw)
+                                    kb = build_otp_fw_kb(otp, fw, msg_text=msg_text)
                                     _enqueue_otp_send(send_otp_message, fw["chat_id"], display_msg, {"inline_keyboard": kb})
                                 except Exception as e:
                                     print(f"[iVASMS OTP] fw_group send failed ({fw.get('chat_id')}): {e}")
@@ -14782,7 +14867,7 @@ def mknetwork_sms_listener():
 
                                 for fw in bot_settings.get("fw_groups", []):
                                     try:
-                                        kb = build_otp_fw_kb(otp, fw)
+                                        kb = build_otp_fw_kb(otp, fw, msg_text=msg_text)
                                         _enqueue_otp_send(send_otp_message, fw["chat_id"], display_msg, {"inline_keyboard": kb})
                                     except Exception as e:
                                         print(f"[MKNET OTP] fw_group send failed ({fw.get('chat_id')}): {e}")
