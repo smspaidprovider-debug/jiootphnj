@@ -5360,9 +5360,11 @@ def _enrich_and_forward_otp(item, panel_name, _recv_ts):
 _nexor_alloc_cache = {}   # {(base_url, token): {"ts": float, "nums": set, "suffix_map": dict, "total": int, "samples": list, "ranges": dict}}
 _nexor_backoff_until = {} # {token: unix_ts}
 _nexor_req_times = {}     # {token: [unix_ts, ...]} sliding 60 s window
-_nexor_rr_state = {}      # {token: {"hot": int, "warm": int, "cold": int, "last_log": float, "last_rem": str}}
+_nexor_rr_state = {}      # {token: {"hot": int, "warm": int, "cold": int, "cycle": int, "last_log": float, "last_rem": str}}
 _nexor_lock = threading.Lock()
-_NEXOR_MAX_REQ_PER_MIN = 50
+_NEXOR_MAX_REQ_PER_MIN = 55
+_support_ticket_map = {}  # {(admin_id, msg_id): user_id} for native Telegram swipe-reply
+_support_ticket_lock = threading.Lock()
 
 
 def _is_nexor_iprn_panel(p: dict) -> bool:
@@ -5504,7 +5506,7 @@ def _nexor_iprn_fetch_sms_for_number(base_origin: str, token: str, number: str):
         res = _get_session().get(
             f"{base_origin}/api/sms/message",
             headers=headers,
-            params={"number": num_clean},
+            params={"number": num_clean, "client_key": token},
             timeout=8,
         )
         raw = res.text
@@ -5513,11 +5515,11 @@ def _nexor_iprn_fetch_sms_for_number(base_origin: str, token: str, number: str):
         rem_hdr = res.headers.get("X-RateLimit-Remaining")
         if rem_hdr is not None:
             with _nexor_lock:
-                st_rec = _nexor_rr_state.setdefault(token, {"hot": 0, "warm": 0, "cold": 0, "last_log": 0.0, "last_rem": "?"})
+                st_rec = _nexor_rr_state.setdefault(token, {"hot": 0, "warm": 0, "cold": 0, "cycle": 0, "last_log": 0.0, "last_rem": "?"})
                 st_rec["last_rem"] = str(rem_hdr)
             try:
-                if int(rem_hdr) <= 4:
-                    _nexor_backoff_until[token] = max(_nexor_backoff_until.get(token, 0), time.time() + 8)
+                if int(rem_hdr) <= 3:
+                    _nexor_backoff_until[token] = max(_nexor_backoff_until.get(token, 0), time.time() + 6)
             except Exception:
                 pass
 
@@ -5592,10 +5594,12 @@ def _poll_nexor_iprn_panel(p: dict):
     if avail_budget <= 0:
         return []
 
-    # Build 3 priority tiers sorted NEWEST-FIRST so newly assigned users ALWAYS get polled first:
-    #   HOT  : assigned/released in last 15 min (Nexor keeps messages for 10 min)
-    #   WARM : active sessions 15 min – 2 hours old + active bulk sessions
-    #   COLD : active sessions > 2 hours old (when num_expiry == 0)
+    # Build 3 fair priority lanes sorted NEWEST-FIRST so single-number users NEVER
+    # get starved behind 50-number bulk sessions, and older sessions (>2h when num_expiry==0)
+    # still get polled regularly:
+    #   HOT  : active single-number sessions (<=20 min) + recently released numbers (<=10 min)
+    #   WARM : active single-number sessions (20 min – 6 h) + active bulk sessions
+    #   COLD : older single-number sessions (>6 h) + configured test number
     hot_list, warm_list, cold_list = [], [], []
     seen = set()
 
@@ -5613,7 +5617,7 @@ def _poll_nexor_iprn_panel(p: dict):
     sess_items.sort(key=lambda x: x[0], reverse=True)
     for ts_a, nums in sess_items:
         age = (now - ts_a) if ts_a > 0 else 999999.0
-        target_bucket = hot_list if age <= 900.0 else (warm_list if age <= 7200.0 else cold_list)
+        target_bucket = hot_list if age <= 1200.0 else (warm_list if age <= 21600.0 else cold_list)
         for n in nums:
             _add_to(target_bucket, n)
 
@@ -5632,16 +5636,14 @@ def _poll_nexor_iprn_panel(p: dict):
     except Exception:
         pass
 
-    # 3. Active bulk sessions sorted NEWEST created_at first
+    # 3. Active bulk sessions sorted NEWEST created_at first (placed in WARM so bulk never starves fresh singles)
     try:
         with bulk_sessions_lock:
             _b_snap = [dict(bs) for bs in bulk_sessions.values() if float(bs.get("expires_at") or 0) >= now]
         _b_snap.sort(key=lambda b: float(b.get("created_at") or 0.0), reverse=True)
         for bs in _b_snap:
-            age_b = now - float(bs.get("created_at") or 0.0)
-            target_bucket = hot_list if age_b <= 900.0 else warm_list
             for n in (bs.get("numbers") or []):
-                _add_to(target_bucket, n)
+                _add_to(warm_list, n)
     except Exception:
         pass
 
@@ -5654,12 +5656,13 @@ def _poll_nexor_iprn_panel(p: dict):
     if not hot_list and not warm_list and not cold_list:
         return []
 
-    # Pick a paced batch of at most 3 numbers per cycle using persistent round-robin cursors
-    # (3 req per ~3.5 s cycle = ~50 req/min max, smooth & zero 429 lockouts!)
+    # Pick a paced batch of up to 3 numbers per ~2.3 s cycle (~52 req/min max, zero 429s!)
     max_this_cycle = min(3, avail_budget)
     targets = []
     with _nexor_lock:
-        rr = _nexor_rr_state.setdefault(token, {"hot": 0, "warm": 0, "cold": 0, "last_log": 0.0, "last_rem": "?"})
+        rr = _nexor_rr_state.setdefault(token, {"hot": 0, "warm": 0, "cold": 0, "cycle": 0, "last_log": 0.0, "last_rem": "?"})
+        rr["cycle"] = int(rr.get("cycle", 0)) + 1
+        cyc = rr["cycle"]
 
         def _take_rr(bucket, key, count):
             picked = []
@@ -5673,18 +5676,24 @@ def _poll_nexor_iprn_panel(p: dict):
             rr[key] = (start + take) % blen
             return picked
 
-        if hot_list:
-            # Give priority to HOT; reserve 1 slot for WARM if budget allows and WARM exists
-            warm_slots = 1 if (warm_list and max_this_cycle >= 3) else 0
-            hot_slots = max_this_cycle - warm_slots
-            targets.extend(_take_rr(hot_list, "hot", hot_slots))
-            if warm_slots:
-                targets.extend(_take_rr(warm_list, "warm", warm_slots))
-        elif warm_list:
-            targets.extend(_take_rr(warm_list, "warm", min(2, max_this_cycle)))
-        else:
-            # Cold only (sessions >2h old or idle test number): check 1 per cycle gently
+        slots_left = max_this_cycle
+        # Give cold lane 1 slot every 3rd cycle so >6h sessions are never starved
+        if cold_list and (cyc % 3 == 0) and slots_left >= 2:
             targets.extend(_take_rr(cold_list, "cold", 1))
+            slots_left -= 1
+
+        if hot_list and warm_list:
+            warm_n = 1 if slots_left >= 2 else 0
+            hot_n = slots_left - warm_n
+            targets.extend(_take_rr(hot_list, "hot", hot_n))
+            if warm_n:
+                targets.extend(_take_rr(warm_list, "warm", warm_n))
+        elif hot_list:
+            targets.extend(_take_rr(hot_list, "hot", slots_left))
+        elif warm_list:
+            targets.extend(_take_rr(warm_list, "warm", slots_left))
+        elif cold_list and not targets:
+            targets.extend(_take_rr(cold_list, "cold", min(2, slots_left)))
 
         if now - rr["last_log"] >= 60.0:
             rr["last_log"] = now
@@ -5697,15 +5706,21 @@ def _poll_nexor_iprn_panel(p: dict):
     if not targets:
         return []
 
+    # Fetch the 1-3 selected numbers concurrently so a 3-number batch completes in ~0.35 s
     found = []
-    for num in targets:
-        if _nexor_backoff_until.get(token, 0) > time.time():
-            break
-        st, item, _ = _nexor_iprn_fetch_sms_for_number(base_origin, token, num)
-        if st == 429:
-            break
+    if len(targets) == 1:
+        st, item, _ = _nexor_iprn_fetch_sms_for_number(base_origin, token, targets[0])
         if st == 200 and item:
             found.append(item)
+    else:
+        futs = [_BG_TG_POOL.submit(_nexor_iprn_fetch_sms_for_number, base_origin, token, num) for num in targets]
+        for f in futs:
+            try:
+                st, item, _ = f.result(timeout=10)
+                if st == 200 and item:
+                    found.append(item)
+            except Exception:
+                pass
     return found
 
 
@@ -5931,8 +5946,8 @@ def _single_panel_worker(idx_ref):
             sleep_secs = 4
         elif _is_nexor_iprn_panel(p):
             # Nexor-IPRN enforces 60 req/min total across /api/sms/message;
-            # pacing ~3 s per 1-3 number batch keeps us smoothly under 50 req/min with zero 429s.
-            sleep_secs = 3.0
+            # pacing ~2.3 s per parallel 1-3 number batch keeps us smoothly under 55 req/min with zero 429s.
+            sleep_secs = 2.3
         else:
             base_interval = p.get("fetch_interval", 2)
             since_last = time.time() - _speed_tracker.get("last_otp_ts", 0)
@@ -8737,7 +8752,22 @@ def _handle_message_inner(msg):
         if isinstance(state, str) and state.startswith("at_"):
             if is_admin(chat_id) and _at_handle_state(chat_id, state, text, msg):
                 return
-        
+
+        # ── Direct Support Chat: user -> admins ──────────────────────────────
+        if state == "wait_for_support_msg":
+            _sup_forward_user_msg_to_admins(chat_id, msg, _from)
+            return
+
+        # ── Direct Support Reply: admin -> user ──────────────────────────────
+        if state == "wait_for_sup_admin_reply" and is_admin(chat_id):
+            _sup_td = temp_data.get(chat_id, {})
+            _target_uid = _sup_td.get("sup_target_uid")
+            if _target_uid:
+                _sup_send_admin_reply_to_user(chat_id, _target_uid, msg)
+            user_states.pop(chat_id, None)
+            temp_data.pop(chat_id, None)
+            return
+
         # 🌟 Auto Captcha Panel Setup Flow 
         if state == "wait_for_cpanel_url" and text:
             temp_data[chat_id]["p_data"]["login_url"] = text.strip()
@@ -9972,10 +10002,17 @@ def _handle_message_inner(msg):
 
         elif state == "wait_for_p_api" and text:
             idx = temp_data[chat_id]["p_idx"]
-            bot_settings["panels"][idx]["api_url"] = text.strip()
+            p = bot_settings["panels"][idx]
+            had_url = bool((p.get("api_url") or "").strip())
+            p["api_url"] = text.strip()
+            # Auto-start monitoring the first time both URL and Token are configured
+            if not had_url and p.get("token", "").strip() and p.get("status") != "ON":
+                p["status"] = "ON"
+            _tok_c = str(p.get("token") or "").strip()
+            if _tok_c:
+                _nexor_backoff_until.pop(_tok_c, None)
             save_db()
             delete_message(chat_id, msg["message_id"])
-            p = bot_settings["panels"][idx]
             ui_text = f"⚙️ <b>Configure {p['name']}</b>\n\n<b>Type:</b> {p['type']}\n<b>Status:</b> {'🟢 Monitoring' if p['status'] == 'ON' else '🔴 Stopped'}\n<b>API URL:</b> <code>{p.get('api_url', 'None')}</code>\n<b>Token:</b> <code>{p.get('token', 'None')}</code>"
             edit_message(chat_id, temp_data[chat_id]["msg_id"], render_body_text(ui_text), reply_markup=panel_config_keyboard(idx))
             del user_states[chat_id]
@@ -9984,10 +10021,16 @@ def _handle_message_inner(msg):
 
         elif state == "wait_for_p_tok" and text:
             idx = temp_data[chat_id]["p_idx"]
-            bot_settings["panels"][idx]["token"] = text.strip()
+            p = bot_settings["panels"][idx]
+            had_tok = bool((p.get("token") or "").strip())
+            new_tok = text.strip()
+            p["token"] = new_tok
+            # Auto-start monitoring the first time both URL and Token are configured
+            if not had_tok and (p.get("api_url", "").strip() or p.get("full_api_url", "").strip()) and p.get("status") != "ON":
+                p["status"] = "ON"
+            _nexor_backoff_until.pop(new_tok, None)
             save_db()
             delete_message(chat_id, msg["message_id"])
-            p = bot_settings["panels"][idx]
             ui_text = f"⚙️ <b>Configure {p['name']}</b>\n\n<b>Type:</b> {p['type']}\n<b>Status:</b> {'🟢 Monitoring' if p['status'] == 'ON' else '🔴 Stopped'}\n<b>API URL:</b> <code>{p.get('api_url', 'None')}</code>\n<b>Token:</b> <code>{p.get('token', 'None')}</code>"
             edit_message(chat_id, temp_data[chat_id]["msg_id"], render_body_text(ui_text), reply_markup=panel_config_keyboard(idx))
             del user_states[chat_id]
@@ -9996,10 +10039,16 @@ def _handle_message_inner(msg):
 
         elif state == "wait_for_p_fapi" and text:
             idx = temp_data[chat_id]["p_idx"]
-            bot_settings["panels"][idx]["full_api_url"] = text.strip()
+            p = bot_settings["panels"][idx]
+            had_fapi = bool((p.get("full_api_url") or "").strip())
+            p["full_api_url"] = text.strip()
+            if not had_fapi and p.get("status") != "ON":
+                p["status"] = "ON"
+            _tok_c = str(p.get("token") or "").strip()
+            if _tok_c:
+                _nexor_backoff_until.pop(_tok_c, None)
             save_db()
             delete_message(chat_id, msg["message_id"])
-            p = bot_settings["panels"][idx]
             ui_text = f"⚙️ <b>Configure {p['name']}</b>\n\n<b>Type:</b> {p['type']}\n<b>Status:</b> {'🟢 Monitoring' if p['status'] == 'ON' else '🔴 Stopped'}\n<b>API URL:</b> <code>{p.get('api_url', 'None')}</code>\n<b>Full API URL:</b> <code>{p.get('full_api_url', 'None')}</code>"
             edit_message(chat_id, temp_data[chat_id]["msg_id"], render_body_text(ui_text), reply_markup=panel_config_keyboard(idx))
             del user_states[chat_id]
@@ -10576,19 +10625,8 @@ def _handle_message_inner(msg):
             send_message(chat_id, txt, reply_markup={"inline_keyboard": kb})
 
     elif text in ("Support", "SUPPORT", "🚨 Support", "👍 Support"):
-        sup_link = (bot_settings.get("support_link", "") or "").strip()
-        if sup_link.startswith("https://t.me/") and not sup_link.startswith("https://t.me/+"):
-            sup_handle = "@" + sup_link.split("https://t.me/", 1)[1].strip("/")
-        elif sup_link.startswith("http://t.me/") and not sup_link.startswith("http://t.me/+"):
-            sup_handle = "@" + sup_link.split("http://t.me/", 1)[1].strip("/")
-        else:
-            sup_handle = sup_link or "@support"
-        txt = render_body_text(
-            f"🚨 <b>Support</b>\n\n"
-            f"❗ Need help or have a question?\n"
-            f"📩 Contact our support: {html.escape(sup_handle)}"
-        )
-        send_message(chat_id, txt)
+        _send_support_card(chat_id)
+        user_states[chat_id] = "wait_for_support_msg"
 
     elif text.strip().upper() in ("BULK NUMBER", "📁 BULK NUMBER", "💎 BULK NUMBER") or text.split("@")[0].strip().lower() == "/bulk":
         if not bot_settings.get("bulk_enabled", True):
@@ -10596,6 +10634,166 @@ def _handle_message_inner(msg):
         else:
             b_txt, b_kb = _build_bulk_service_ui()
             send_message(chat_id, b_txt, reply_markup=b_kb)
+
+    # Native Telegram swipe-reply from an admin to a forwarded support ticket
+    elif is_admin(chat_id) and isinstance(msg.get("reply_to_message"), dict):
+        _rep_mid = msg["reply_to_message"].get("message_id")
+        with _support_ticket_lock:
+            _rep_uid = _support_ticket_map.get((chat_id, _rep_mid))
+        if _rep_uid:
+            _sup_send_admin_reply_to_user(chat_id, _rep_uid, msg)
+
+
+def _resolve_support_url() -> str:
+    """Return a valid Telegram URL to message the Owner / Support admin directly."""
+    sup = (bot_settings.get("support_link", "") or "").strip()
+    if sup.lower().rstrip("/") in ("", "https://t.me/your_support", "http://t.me/your_support", "@your_support"):
+        return f"tg://user?id={OWNER_ID}"
+    if sup.startswith(("https://", "http://", "tg://")):
+        return sup
+    if sup.startswith("@") and len(sup) > 1:
+        return f"https://t.me/{sup[1:].strip('/')}"
+    if sup and " " not in sup and "." not in sup:
+        return f"https://t.me/{sup.strip('/')}"
+    return f"tg://user?id={OWNER_ID}"
+
+
+def _build_support_card_payload():
+    """Build the screenshot-matched Support message & OWNERS button (without EM)."""
+    sup_url = _resolve_support_url()
+    badge_html = '<tg-emoji emoji-id="5352694861990501856">✅</tg-emoji>'
+    phone_html = '<tg-emoji emoji-id="5334998226636390258">📞</tg-emoji>'
+    txt = render_body_text(
+        f"{badge_html} <b>OWNERS</b>\n\n"
+        f"{phone_html} For any support. please\n"
+        f"message us now. Thank you!\n\n"
+        f"⬇️ Always Active 👽"
+    )
+    kb = {
+        "inline_keyboard": [[
+            {
+                "text": "OWNERS",
+                "icon_custom_emoji_id": "5336983442125001376",
+                "url": sup_url,
+                "style": "primary",
+            }
+        ]]
+    }
+    return txt, kb
+
+
+def _send_support_card(chat_id):
+    txt, kb = _build_support_card_payload()
+    send_message(chat_id, txt, reply_markup=kb)
+
+
+def _sup_admin_ids():
+    ids = []
+    for raw in [OWNER_ID] + list(bot_settings.get("admins", [])):
+        try:
+            aid = int(raw)
+            if aid not in ids:
+                ids.append(aid)
+        except Exception:
+            pass
+    return ids
+
+
+def _sup_forward_user_msg_to_admins(user_id, msg, sender_info):
+    """Forward a user's in-bot support message (text or media) directly to all admins."""
+    fname = html.escape(str((sender_info or {}).get("first_name") or "User"))
+    uname = str((sender_info or {}).get("username") or "").strip()
+    uname_part = f" (@{html.escape(uname)})" if uname else ""
+    msg_text = (msg.get("text") or msg.get("caption") or "").strip()
+    has_media = any(k in msg for k in ("photo", "document", "video", "voice", "audio", "sticker", "animation"))
+
+    header = (
+        f"📩 <b>New Support Message</b>\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"👤 <b>User:</b> {fname}{uname_part}\n"
+        f"🆔 <b>ID:</b> <code>{user_id}</code>\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+    )
+    body = html.escape(msg_text) if msg_text else "<i>(Media message attached below)</i>"
+    reply_kb = {
+        "inline_keyboard": [[
+            {
+                "text": "Reply",
+                "icon_custom_emoji_id": "5337302974806922068",
+                "callback_data": f"sup_reply_{user_id}",
+                "style": "primary",
+            }
+        ]]
+    }
+
+    sent_any = False
+    for aid in _sup_admin_ids():
+        try:
+            r = send_message(aid, render_body_text(header + body), reply_markup=reply_kb)
+            if isinstance(r, dict) and r.get("ok"):
+                sent_any = True
+                mid = (r.get("result") or {}).get("message_id")
+                if mid:
+                    with _support_ticket_lock:
+                        _support_ticket_map[(aid, mid)] = user_id
+                        if len(_support_ticket_map) > 500:
+                            _support_ticket_map.pop(next(iter(_support_ticket_map)))
+            if has_media:
+                cr = api_call("copyMessage", {"chat_id": aid, "from_chat_id": user_id, "message_id": msg["message_id"]})
+                if isinstance(cr, dict) and cr.get("ok"):
+                    sent_any = True
+                    cmid = (cr.get("result") or {}).get("message_id")
+                    if cmid:
+                        with _support_ticket_lock:
+                            _support_ticket_map[(aid, cmid)] = user_id
+        except Exception:
+            pass
+
+    if sent_any:
+        send_message(
+            user_id,
+            render_body_text(
+                f"{PEM['ok']} <b>Message sent to Support!</b>\n"
+                f"Our admin will reply to you here shortly."
+            ),
+        )
+    else:
+        send_message(user_id, render_body_text(f"{PEM['warn']} Could not deliver your message right now. Please tap <b>OWNERS</b> above."))
+
+
+def _sup_send_admin_reply_to_user(admin_id, target_uid, msg):
+    """Send an admin's support reply (text or media) directly back to the user."""
+    rep_text = (msg.get("text") or msg.get("caption") or "").strip()
+    has_media = any(k in msg for k in ("photo", "document", "video", "voice", "audio", "sticker", "animation"))
+    sup_url = _resolve_support_url()
+    user_kb = {
+        "inline_keyboard": [
+            [
+                {"text": "Reply Back", "icon_custom_emoji_id": "5337302974806922068", "callback_data": "sup_user_reply", "style": "success"},
+                {"text": "OWNERS", "icon_custom_emoji_id": "5336983442125001376", "url": sup_url, "style": "primary"},
+            ]
+        ]
+    }
+    try:
+        if has_media:
+            api_call("copyMessage", {"chat_id": target_uid, "from_chat_id": admin_id, "message_id": msg["message_id"]})
+            ok_r = send_message(
+                target_uid,
+                render_body_text(f"{PEM['msg']} <b>Support Admin Reply</b>" + (f"\n\n{html.escape(rep_text)}" if rep_text else "")),
+                reply_markup=user_kb,
+            )
+        else:
+            ok_r = send_message(
+                target_uid,
+                render_body_text(f"{PEM['msg']} <b>Support Admin Reply</b>\n━━━━━━━━━━━━━━━━━━\n{html.escape(rep_text)}"),
+                reply_markup=user_kb,
+            )
+        if isinstance(ok_r, dict) and ok_r.get("ok"):
+            send_message(admin_id, render_body_text(f"{PEM['ok']} <b>Reply sent</b> to user <code>{target_uid}</code>!"))
+        else:
+            send_message(admin_id, render_body_text(f"{PEM['no']} Could not deliver reply to <code>{target_uid}</code> (user may have blocked the bot)."))
+    except Exception as _se:
+        send_message(admin_id, render_body_text(f"{PEM['no']} Failed to send reply: <code>{html.escape(str(_se))}</code>"))
 
 def expire_previous_number(chat_id, current_msg_id=None, return_to_stock=False):
     if chat_id in user_active_sessions:
@@ -11296,6 +11494,36 @@ def _handle_callback_inner(call):
         else:
             sup_handle = sup_link or "Support"
         answer_callback(call["id"], f"Contact {sup_handle} to deposit Product Balance.", show_alert=True)
+
+    elif data == "sup_user_reply":
+        user_states[chat_id] = "wait_for_support_msg"
+        answer_callback(call["id"])
+        send_message(
+            chat_id,
+            render_body_text(f"{PEM['msg']} Type and send your message below — it will go straight to our Support Admin:"),
+            reply_markup=get_cancel_kb(),
+        )
+
+    elif data.startswith("sup_reply_"):
+        if not is_admin(chat_id):
+            answer_callback(call["id"], "🚫 Admins only!", show_alert=True)
+            return
+        try:
+            target_uid = int(data[len("sup_reply_"):])
+        except ValueError:
+            answer_callback(call["id"], "❌ Invalid user ID.", show_alert=True)
+            return
+        user_states[chat_id] = "wait_for_sup_admin_reply"
+        temp_data[chat_id] = {"sup_target_uid": target_uid, "sup_msg_id": msg_id}
+        answer_callback(call["id"])
+        send_message(
+            chat_id,
+            render_body_text(
+                f"{PEM['msg']} <b>Reply to User</b> <code>{target_uid}</code>\n\n"
+                f"Send your reply message now (text, photo, or file):"
+            ),
+            reply_markup=get_cancel_kb(),
+        )
 
     elif data == "open_traffic_report":
         txt, markup = build_traffic_ui()
