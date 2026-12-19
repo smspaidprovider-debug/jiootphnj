@@ -179,7 +179,12 @@ GLOBAL_BODY_EMOJIS = {
     # now they show as Telegram premium animated emoji where supported.
     "🏆": "5361409666476013371", "🥇": "5361607641706451754",
     "🥈": "5361498674855269181", "🥉": "5361554452416003460",
-    "🎉": "5354024891729614858", "🎖": "5357765700278574874"
+    "🎉": "5354024891729614858", "🎖": "5357765700278574874",
+    # ── Additional verified UI emojis reused across dashboards ──────────────
+    "⚡": "5346188613602263703", "💵": "5359437015752401733",
+    "🪙": "5888561507557447441", "📧": "5303416490295304868",
+    "📩": "5303416490295304868", "🔄": "5465368548702446780",
+    "📞": "5334998226636390258", "⬅️": "5267490665117275176",
 }
 
 DEFAULT_CUSTOM_MESSAGES = {
@@ -7542,11 +7547,11 @@ def build_traffic_rich_ui():
     )
 
     fire_html = '<tg-emoji emoji-id="5337267511261960341">🔥</tg-emoji>'
-    bolt_html = '⚡'
+    bolt_html = '<tg-emoji emoji-id="5346188613602263703">⚡</tg-emoji>'
     total_all = sum(v["count"] for v in stats.values())
 
     rows_html = []
-    fb_lines = [f"⚡ <b>LIVE TRAFFIC DASHBOARD</b>\n"]
+    fb_lines = [f"{bolt_html} <b>LIVE TRAFFIC DASHBOARD</b>\n"]
 
     if not sorted_groups:
         rows_html.append(
@@ -7594,12 +7599,12 @@ def build_traffic_rich_ui():
         f'</table>\n'
         f'<blockquote>{fire_html} <i>Data is updated based on OTP activity in the last {_tw_min} minutes.</i></blockquote>'
     )
-    fb_lines.append(f"\n<blockquote>🔥 <i>Data is updated based on OTP activity in the last {_tw_min} minutes.</i></blockquote>")
+    fb_lines.append(f"\n<blockquote>{fire_html} <i>Data is updated based on OTP activity in the last {_tw_min} minutes.</i></blockquote>")
     fallback_txt = render_body_text("\n".join(fb_lines))
 
     kb = [
         [{"text": "Refresh", "icon_custom_emoji_id": "5465368548702446780", "_fallback_emoji": "🔄", "callback_data": "refresh_traffic", "style": "primary"}],
-        [{"text": "« Back", "callback_data": "back_to_stats"}],
+        [{"text": "Back", "icon_custom_emoji_id": "5267490665117275176", "_fallback_emoji": "«", "callback_data": "back_to_stats"}],
     ]
     return rich_html, fallback_txt, {"inline_keyboard": kb}
 
@@ -7712,11 +7717,15 @@ def build_leaderboard_rich_ui(mode="today"):
     from datetime import timedelta
     now = datetime.now()
 
+    cal_html = '<tg-emoji emoji-id="5352585194295564660">📅</tg-emoji>'
+    gem_html = '<tg-emoji emoji-id="5352838545826420397">💎</tg-emoji>'
     if mode == "today":
         rows    = _lb_fetch_today()
         entries = [(uid, cnt, _lb_get_name(uid)) for uid, cnt in rows]
         title_txt = "TODAY'S LEADERBOARD"
-        sub_txt   = f"📅 {now.strftime('%A, %d %b %Y')} — Top OTP earners"
+        sub_body  = f"{now.strftime('%A, %d %b %Y')} — Top OTP earners"
+        sub_icon  = cal_html
+        sub_txt   = f"📅 {sub_body}"
         empty_txt = "No OTP activity yet today. Be the first to claim the top spot!"
     elif mode == "weekly":
         rows    = _lb_fetch_weekly()
@@ -7724,13 +7733,17 @@ def build_leaderboard_rich_ui(mode="today"):
         start   = (now - timedelta(days=6)).strftime("%d %b")
         end     = now.strftime("%d %b %Y")
         title_txt = "WEEKLY LEADERBOARD"
-        sub_txt   = f"📅 {start} → {end} — Last 7 days"
+        sub_body  = f"{start} → {end} — Last 7 days"
+        sub_icon  = cal_html
+        sub_txt   = f"📅 {sub_body}"
         empty_txt = "No OTP activity recorded this week yet."
     else:  # alltime
         rows    = _lb_fetch_alltime()
         entries = [(uid, cnt, _lb_get_name(uid)) for uid, cnt, _, _ in rows]
         title_txt = "ALL-TIME LEADERBOARD"
-        sub_txt   = "💎 The greatest OTP earners of all time"
+        sub_body  = "The greatest OTP earners of all time"
+        sub_icon  = gem_html
+        sub_txt   = f"💎 {sub_body}"
         empty_txt = "No OTP data has been recorded yet."
 
     trophy_html = '<tg-emoji emoji-id="5361409666476013371">🏆</tg-emoji>'
@@ -7763,9 +7776,9 @@ def build_leaderboard_rich_ui(mode="today"):
         f'<thead><tr><th align="center">Rank</th><th align="left">User</th><th align="right">OTPs</th></tr></thead>'
         f'<tbody>{"".join(rows_html)}</tbody>'
         f'</table>\n'
-        f'<blockquote><i>{html.escape(sub_txt)}</i></blockquote>'
+        f'<blockquote>{sub_icon} <i>{html.escape(sub_body)}</i></blockquote>'
     )
-    fb_lines.append(f"\n<blockquote><i>{html.escape(sub_txt)}</i></blockquote>")
+    fb_lines.append(f"\n<blockquote>{sub_icon} <i>{html.escape(sub_body)}</i></blockquote>")
     fallback_txt = render_body_text("\n".join(fb_lines))
 
     s_today   = "primary" if mode == "today"   else "success"
@@ -7826,6 +7839,18 @@ def _set_user_wallet(user_id, field, value):
         _firebase_sync.mark_dirty()
 
 
+def _wallet_method_icon(keys, fallback_char, fallback_eid):
+    """Return (emoji_id, tg_emoji_html) checking bot_settings['premium_apps'] first."""
+    apps = bot_settings.get("premium_apps", {})
+    for k in keys:
+        entry = apps.get(k)
+        if isinstance(entry, dict) and str(entry.get("id") or "").strip().isdigit():
+            eid = str(entry["id"]).strip()
+            ch = str(entry.get("char") or fallback_char)
+            return eid, f'<tg-emoji emoji-id="{eid}">{ch}</tg-emoji>'
+    return fallback_eid, f'<tg-emoji emoji-id="{fallback_eid}">{fallback_char}</tg-emoji>'
+
+
 def build_wallet_rich_ui(chat_id):
     """Build screenshot-matched USER WALLET DASHBOARD using native Bot API 10.1 table."""
     u_data = get_user(chat_id)
@@ -7837,6 +7862,10 @@ def build_wallet_rich_ui(chat_id):
     tether_html = '<tg-emoji emoji-id="5359437015752401733">💵</tg-emoji>'
     id_html = '<tg-emoji emoji-id="5352862640592949843">🆔</tg-emoji>'
     warn_html = '<tg-emoji emoji-id="5336944168944047463">⚠️</tg-emoji>'
+    card_html = '<tg-emoji emoji-id="5472250091332993630">💳</tg-emoji>'
+    _bk_eid, bkash_html = _wallet_method_icon(("BKASH",), "🩷", "5472250091332993630")
+    _pl_eid, poly_html = _wallet_method_icon(("POLYGON", "MATIC", "USDT"), "🟣", "5888561507557447441")
+
     bal_disp = html.escape(format_currency(bal))
     bkash_disp = html.escape(bkash_addr if len(bkash_addr) <= 22 else bkash_addr[:10] + "…" + bkash_addr[-6:])
     poly_disp = html.escape(poly_addr if len(poly_addr) <= 22 else poly_addr[:10] + "…" + poly_addr[-6:])
@@ -7845,8 +7874,8 @@ def build_wallet_rich_ui(chat_id):
     dep_fb = ""
     if deposit_bal > 0:
         dep_disp = html.escape(format_currency(deposit_bal))
-        dep_row = f'<tr><td>💳 <b>Product Deposit</b></td><td align="right"><code>{dep_disp}</code></td></tr>'
-        dep_fb = f"💳 <b>Product Deposit:</b> <code>{dep_disp}</code>\n"
+        dep_row = f'<tr><td>{card_html} <b>Product Deposit</b></td><td align="right"><code>{dep_disp}</code></td></tr>'
+        dep_fb = f"{card_html} <b>Product Deposit:</b> <code>{dep_disp}</code>\n"
 
     rich_html = (
         f'<p>{tether_html} <b>USER WALLET DASHBOARD</b></p>\n'
@@ -7854,8 +7883,8 @@ def build_wallet_rich_ui(chat_id):
         f'<tr><td>{id_html} <b>User ID</b></td><td align="right"><code>{chat_id}</code></td></tr>'
         f'<tr><td>{tether_html} <b>Available Balance</b></td><td align="right"><code>{bal_disp}</code></td></tr>'
         f'{dep_row}'
-        f'<tr><td>🩷 <b>Bkash</b></td><td align="right"><code>{bkash_disp}</code></td></tr>'
-        f'<tr><td>🟣 <b>Polygon (USDT)</b></td><td align="right"><code>{poly_disp}</code></td></tr>'
+        f'<tr><td>{bkash_html} <b>Bkash</b></td><td align="right"><code>{bkash_disp}</code></td></tr>'
+        f'<tr><td>{poly_html} <b>Polygon (USDT)</b></td><td align="right"><code>{poly_disp}</code></td></tr>'
         f'</tbody></table>\n'
         f'<blockquote>{warn_html} <i>Double-check your wallet! Wrong details = no refund.</i></blockquote>'
     )
@@ -7864,8 +7893,8 @@ def build_wallet_rich_ui(chat_id):
         f"{id_html} <b>User ID:</b> <code>{chat_id}</code>\n"
         f"{tether_html} <b>Available Balance:</b> <code>{bal_disp}</code>\n"
         f"{dep_fb}"
-        f"🩷 <b>Bkash:</b> <code>{bkash_disp}</code>\n"
-        f"🟣 <b>Polygon (USDT):</b> <code>{poly_disp}</code>\n\n"
+        f"{bkash_html} <b>Bkash:</b> <code>{bkash_disp}</code>\n"
+        f"{poly_html} <b>Polygon (USDT):</b> <code>{poly_disp}</code>\n\n"
         f"<blockquote>{warn_html} <i>Double-check your wallet! Wrong details = no refund.</i></blockquote>"
     )
     kb = [
@@ -8791,7 +8820,7 @@ def _build_num_card_kb(nums, service, country, emoji_id_srv, cc_on):
     view_otp_btn = (
         {
             "text": "VIEW OTP",
-            "icon_custom_emoji_id": "5337302974806922068",
+            "icon_custom_emoji_id": "5303416490295304868",
             "_fallback_emoji": "📩",
             "url": otp_url,
             "style": "primary",
@@ -8799,7 +8828,7 @@ def _build_num_card_kb(nums, service, country, emoji_id_srv, cc_on):
         if otp_url
         else {
             "text": "VIEW OTP",
-            "icon_custom_emoji_id": "5337302974806922068",
+            "icon_custom_emoji_id": "5303416490295304868",
             "_fallback_emoji": "📩",
             "callback_data": "no_otp_link",
             "style": "primary",
@@ -10945,6 +10974,7 @@ def _build_support_card_payload():
             {
                 "text": "OWNERS",
                 "icon_custom_emoji_id": "5336983442125001376",
+                "_fallback_emoji": "🕓",
                 "url": sup_url,
                 "style": "primary",
             }
@@ -11820,27 +11850,32 @@ def _handle_callback_inner(call):
         ref_comm = float(u_data.get("ref_commission_earned", 0.0) or 0.0)
         ref_bonus = float(u_data.get("ref_bonus_earned", 0.0) or 0.0)
         comm_rate = float(bot_settings.get("ref_commission", 0.0) or 0.0)
+        grp_html = '<tg-emoji emoji-id="5841494459904168607">👥</tg-emoji>'
+        dol_html = '<tg-emoji emoji-id="5359437015752401733">💵</tg-emoji>'
+        bag_html = '<tg-emoji emoji-id="5190576863226933563">💰</tg-emoji>'
+        gft_html = '<tg-emoji emoji-id="5332724926216428039">🎁</tg-emoji>'
+        lnk_html = '<tg-emoji emoji-id="5420517437885943844">🔗</tg-emoji>'
         rich_html = (
             f'<p>{PEM["link"]} <b>REFERRAL DASHBOARD</b></p>\n'
             f'<table bordered><tbody>'
-            f'<tr><td>👥 <b>Total Referrals</b></td><td align="right"><code>{refs}</code></td></tr>'
-            f'<tr><td>💵 <b>Commission / OTP</b></td><td align="right"><code>{html.escape(format_currency(comm_rate))}</code></td></tr>'
-            f'<tr><td>💰 <b>Commission Earned</b></td><td align="right"><code>{html.escape(format_currency(ref_comm))}</code></td></tr>'
-            f'<tr><td>🎁 <b>Bonuses Earned</b></td><td align="right"><code>{html.escape(format_currency(ref_bonus))}</code></td></tr>'
+            f'<tr><td>{grp_html} <b>Total Referrals</b></td><td align="right"><code>{refs}</code></td></tr>'
+            f'<tr><td>{dol_html} <b>Commission / OTP</b></td><td align="right"><code>{html.escape(format_currency(comm_rate))}</code></td></tr>'
+            f'<tr><td>{bag_html} <b>Commission Earned</b></td><td align="right"><code>{html.escape(format_currency(ref_comm))}</code></td></tr>'
+            f'<tr><td>{gft_html} <b>Bonuses Earned</b></td><td align="right"><code>{html.escape(format_currency(ref_bonus))}</code></td></tr>'
             f'</tbody></table>\n'
-            f'<blockquote>🔗 <code>{html.escape(ref_link)}</code></blockquote>'
+            f'<blockquote>{lnk_html} <code>{html.escape(ref_link)}</code></blockquote>'
         )
         fb_txt = render_body_text(
             f"{PEM['link']} <b>REFERRAL DASHBOARD</b>\n\n"
-            f"👥 Total Referrals: <b>{refs}</b>\n"
-            f"💵 Commission / OTP: <b>{format_currency(comm_rate)}</b>\n"
-            f"💰 Commission Earned: <b>{format_currency(ref_comm)}</b>\n"
-            f"🎁 Bonuses Earned: <b>{format_currency(ref_bonus)}</b>\n\n"
-            f"<code>{ref_link}</code>"
+            f"{grp_html} Total Referrals: <b>{refs}</b>\n"
+            f"{dol_html} Commission / OTP: <b>{format_currency(comm_rate)}</b>\n"
+            f"{bag_html} Commission Earned: <b>{format_currency(ref_comm)}</b>\n"
+            f"{gft_html} Bonuses Earned: <b>{format_currency(ref_bonus)}</b>\n\n"
+            f"{lnk_html} <code>{ref_link}</code>"
         )
         kb = {"inline_keyboard": [
             [{"text": "Copy Refer Link", "icon_custom_emoji_id": "5420517437885943844", "_fallback_emoji": "🚀", "copy_text": {"text": ref_link}, "style": "success"}],
-            [{"text": "« Back", "callback_data": "back_to_wallet", "style": "primary"}],
+            [{"text": "Back", "icon_custom_emoji_id": "5267490665117275176", "_fallback_emoji": "«", "callback_data": "back_to_wallet", "style": "primary"}],
         ]}
         edit_rich_message(chat_id, msg_id, rich_html, fb_txt, reply_markup=kb)
         answer_callback(call["id"])
@@ -11849,17 +11884,19 @@ def _handle_callback_inner(call):
         u_data = get_user(chat_id)
         bk = (u_data.get("bkash_wallet") or "").strip() or "Not Set"
         pl = (u_data.get("polygon_wallet") or "").strip() or "Not Set"
+        bk_eid, bk_html = _wallet_method_icon(("BKASH",), "🩷", "5472250091332993630")
+        pl_eid, pl_html = _wallet_method_icon(("POLYGON", "MATIC", "USDT"), "🟣", "5888561507557447441")
         kb = {"inline_keyboard": [
             [
-                {"text": "Set Bkash", "callback_data": "set_wallet_bkash", "style": "success"},
-                {"text": "Set Polygon (USDT)", "callback_data": "set_wallet_polygon", "style": "primary"},
+                {"text": "Set Bkash", "icon_custom_emoji_id": bk_eid, "_fallback_emoji": "🩷", "callback_data": "set_wallet_bkash", "style": "success"},
+                {"text": "Set Polygon (USDT)", "icon_custom_emoji_id": pl_eid, "_fallback_emoji": "🟣", "callback_data": "set_wallet_polygon", "style": "primary"},
             ],
-            [{"text": "« Back", "callback_data": "back_to_wallet", "style": "danger"}],
+            [{"text": "Back", "icon_custom_emoji_id": "5267490665117275176", "_fallback_emoji": "«", "callback_data": "back_to_wallet", "style": "danger"}],
         ]}
         txt = render_body_text(
             f"⚙️ <b>SET WALLET</b>\n\n"
-            f"🩷 <b>Bkash:</b> <code>{html.escape(bk)}</code>\n"
-            f"🟣 <b>Polygon (USDT):</b> <code>{html.escape(pl)}</code>\n\n"
+            f"{bk_html} <b>Bkash:</b> <code>{html.escape(bk)}</code>\n"
+            f"{pl_html} <b>Polygon (USDT):</b> <code>{html.escape(pl)}</code>\n\n"
             f"<i>Select a wallet below to update it:</i>"
         )
         edit_message(chat_id, msg_id, txt, reply_markup=kb)
