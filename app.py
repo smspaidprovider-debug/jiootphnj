@@ -253,7 +253,9 @@ def init_db():
                          ("joined_at", "REAL"), ("last_active", "REAL"), ("blocked", "INTEGER"),
                          ("deposit_balance", "REAL DEFAULT 0.0"),
                          ("ref_commission_earned", "REAL DEFAULT 0.0"),
-                         ("ref_bonus_earned", "REAL DEFAULT 0.0")]:
+                         ("ref_bonus_earned", "REAL DEFAULT 0.0"),
+                         ("bkash_wallet", "TEXT DEFAULT NULL"),
+                         ("polygon_wallet", "TEXT DEFAULT NULL")]:
             try: c.execute(f"ALTER TABLE users ADD COLUMN {col} {typ}")
             except: pass
         c.execute("""CREATE TABLE IF NOT EXISTS user_2fa_secrets (
@@ -3520,6 +3522,105 @@ def edit_message(chat_id, message_id, text, reply_markup=None, parse_mode="HTML"
             return res2
         return res1
     return res
+
+_rich_msg_unsupported = False
+
+
+def _send_rich_fallback_clean(html_content, strip_emoji=False):
+    out = _strip_tg_emojis(html_content) if strip_emoji else html_content
+    return out
+
+
+def send_rich_message(chat_id, rich_html, fallback_text, reply_markup=None):
+    """Send a Telegram Bot API 10.1+ rich message (native <table>, <blockquote>, etc.)
+    with automatic fallback to regular sendMessage if unsupported or rejected."""
+    global _rich_msg_unsupported, _bot_btn_icons_blocked
+    if _rich_msg_unsupported:
+        return send_message(chat_id, fallback_text, reply_markup=reply_markup)
+
+    init_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=_bot_btn_icons_blocked, strip_style=False) if reply_markup else None
+    payload = {
+        "chat_id": chat_id,
+        "rich_message": {"html": rich_html},
+    }
+    if init_rm:
+        payload["reply_markup"] = init_rm
+
+    res = api_call("sendRichMessage", payload)
+    if isinstance(res, dict) and res.get("ok"):
+        return res
+
+    desc = str((res or {}).get("description", ""))
+    code = (res or {}).get("error_code")
+    desc_up = desc.upper()
+    if code == 404 or "METHOD NOT FOUND" in desc_up or "NOT FOUND" in desc_up:
+        _rich_msg_unsupported = True
+        print(f"[sendRichMessage] unsupported ({code}: {desc}); using standard fallback.", flush=True)
+        return send_message(chat_id, fallback_text, reply_markup=reply_markup)
+
+    print(f"[sendRichMessage {code}] chat={chat_id} err={desc} -> trying fallbacks", flush=True)
+    # Fallback 1: strip <tg-emoji> and button custom emoji icons, keep native <table> & button colors
+    fb_html = _send_rich_fallback_clean(rich_html, strip_emoji=True)
+    fb_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=False) if reply_markup else None
+    fb_payload = {"chat_id": chat_id, "rich_message": {"html": fb_html}}
+    if fb_rm:
+        fb_payload["reply_markup"] = fb_rm
+    res1 = api_call("sendRichMessage", fb_payload)
+    if isinstance(res1, dict) and res1.get("ok"):
+        return res1
+
+    # Fallback 2: strip button styles too
+    if reply_markup:
+        fb2_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=True)
+        fb2_payload = {"chat_id": chat_id, "rich_message": {"html": fb_html}}
+        if fb2_rm:
+            fb2_payload["reply_markup"] = fb2_rm
+        res2 = api_call("sendRichMessage", fb2_payload)
+        if isinstance(res2, dict) and res2.get("ok"):
+            return res2
+
+    # Final fallback: standard sendMessage
+    return send_message(chat_id, fallback_text, reply_markup=reply_markup)
+
+
+def edit_rich_message(chat_id, message_id, rich_html, fallback_text, reply_markup=None):
+    """Edit a message into a Telegram Bot API 10.1+ rich message with automatic fallback."""
+    global _rich_msg_unsupported, _bot_btn_icons_blocked
+    if _rich_msg_unsupported or not message_id:
+        return edit_message(chat_id, message_id, fallback_text, reply_markup=reply_markup)
+
+    init_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=_bot_btn_icons_blocked, strip_style=False) if reply_markup else None
+    payload = {
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "rich_message": {"html": rich_html},
+    }
+    if init_rm:
+        payload["reply_markup"] = init_rm
+
+    res = api_call("editMessageText", payload)
+    if isinstance(res, dict) and (res.get("ok") or "message is not modified" in str(res.get("description", "")).lower()):
+        return res
+
+    desc = str((res or {}).get("description", ""))
+    code = (res or {}).get("error_code")
+    if code == 400 and "RICH_MESSAGE" in desc.upper() and "UNSUPPORTED" in desc.upper():
+        _rich_msg_unsupported = True
+        return edit_message(chat_id, message_id, fallback_text, reply_markup=reply_markup)
+
+    # Fallback 1: strip <tg-emoji> & button custom emoji icons, keep native <table>
+    fb_html = _send_rich_fallback_clean(rich_html, strip_emoji=True)
+    fb_rm = _clean_reply_markup_copy(reply_markup, strip_emoji=True, strip_style=False) if reply_markup else None
+    fb_payload = {"chat_id": chat_id, "message_id": message_id, "rich_message": {"html": fb_html}}
+    if fb_rm:
+        fb_payload["reply_markup"] = fb_rm
+    res1 = api_call("editMessageText", fb_payload)
+    if isinstance(res1, dict) and (res1.get("ok") or "message is not modified" in str(res1.get("description", "")).lower()):
+        return res1
+
+    # Fallback 2: standard edit_message
+    return edit_message(chat_id, message_id, fallback_text, reply_markup=reply_markup)
+
 
 def delete_message(chat_id, message_id):
     if not message_id:
@@ -7402,15 +7503,15 @@ def panel_config_keyboard(idx):
     kb.append([{"text": "Back to Providers", "icon_custom_emoji_id": "5267490665117275176", "callback_data": back_data, "style": "danger"}])
     return {"inline_keyboard": kb}
 
-def build_traffic_ui():
+def build_traffic_rich_ui():
+    """Build screenshot-matched LIVE TRAFFIC DASHBOARD using native Bot API 10.1 table."""
     current_time = time.time()
-    # In-place cleanup — drop entries older than 1 h from the left
-    # (deque is time-ordered: oldest at index 0)
-    _tw = bot_settings.get("traffic_window", 60) * 60
+    _tw_min = int(bot_settings.get("traffic_window", 10) or 10)
+    _tw = _tw_min * 60
     while recent_traffic and current_time - recent_traffic[0].get("time", 0) > _tw:
         recent_traffic.popleft()
 
-    # Build aggregated stats: (service, iso) -> {count, flag, c_name}
+    # Aggregate stats: (service, iso) -> {count, flag, c_name, srv, iso}
     stats = {}
     for t in recent_traffic:
         srv = t.get("service", "Unknown")
@@ -7418,46 +7519,94 @@ def build_traffic_ui():
         flag = t.get("flag", "🌍")
         key = (srv, iso)
         if key not in stats:
-            # Resolve country name
             c_name = iso
-            for code, fdata in bot_settings.get("premium_flags", {}).items():
+            for _code, fdata in bot_settings.get("premium_flags", {}).items():
                 if fdata.get("iso") == iso:
                     c_name = fdata.get("name", iso)
                     break
+            if c_name == iso:
+                _itu = lookup_country_by_key(iso, bot_settings.get("premium_flags", {}))
+                if _itu and _itu.get("name"):
+                    c_name = _itu["name"]
             stats[key] = {"count": 0, "flag": flag, "c_name": c_name, "srv": srv, "iso": iso}
         stats[key]["count"] += 1
 
-    _tw_min = bot_settings.get("traffic_window", 60)
-    txt = f"🔴 <b>Live Traffic (Last {_tw_min} Min)</b>\n\n"
+    # Group by service sorted by total service volume descending
+    grouped = {}
+    for entry in stats.values():
+        grouped.setdefault(entry["srv"], []).append(entry)
+    sorted_groups = sorted(
+        grouped.items(),
+        key=lambda kv: sum(x["count"] for x in kv[1]),
+        reverse=True,
+    )
 
-    kb = []
-    if not stats:
-        txt += f"<i>No recent traffic found in the last {_tw_min} min...</i>\n"
+    fire_html = '<tg-emoji emoji-id="5337267511261960341">🔥</tg-emoji>'
+    bolt_html = '⚡'
+    total_all = sum(v["count"] for v in stats.values())
+
+    rows_html = []
+    fb_lines = [f"⚡ <b>LIVE TRAFFIC DASHBOARD</b>\n"]
+
+    if not sorted_groups:
+        rows_html.append(
+            f'<tr><td colspan="2" align="center"><i>No OTP activity in the last {_tw_min} minutes.</i></td></tr>'
+        )
+        fb_lines.append(f"<i>No OTP activity in the last {_tw_min} minutes.</i>")
     else:
-        total_all = sum(v["count"] for v in stats.values())
-
-        # Sort by count descending so highest OTP sources appear first (highest % auto-first)
-        sorted_entries = sorted(stats.values(), key=lambda x: x["count"], reverse=True)
-
-        for entry in sorted_entries:
-            srv = entry["srv"]
-            iso = entry["iso"]
-            c_name = entry["c_name"]
-            count = entry["count"]
-            pct = (count / total_all * 100) if total_all else 0.0
-
+        max_cnt = max(v["count"] for v in stats.values()) or 1
+        for srv, entries in sorted_groups:
+            entries_sorted = sorted(entries, key=lambda x: x["count"], reverse=True)
             app_full_name, prem_app_html = get_service_info_html(srv)
-            prem_flag_html = get_flag_info_html(iso)
+            svc_label = html.escape(str(app_full_name or srv))
+            span = len(entries_sorted)
+            fb_lines.append(f"\n{_format_svc(app_full_name, prem_app_html)}")
+            for i, entry in enumerate(entries_sorted):
+                cnt = entry["count"]
+                pct = (cnt / total_all * 100) if total_all else 0.0
+                c_name_esc = html.escape(str(entry["c_name"]))
+                prem_flag_html = get_flag_info_html(entry["iso"])
+                if cnt >= 5 or pct >= 25 or cnt >= max_cnt * 0.6:
+                    lvl_html = f'{fire_html} HIGH'
+                    lvl_plain = '🔥 HIGH'
+                elif cnt >= 2 or pct >= 10:
+                    lvl_html = f'{fire_html} MEDIUM'
+                    lvl_plain = '🔥 MEDIUM'
+                else:
+                    lvl_html = 'LOW'
+                    lvl_plain = 'LOW'
+                right_cell = f'{prem_flag_html} <b>{c_name_esc}</b> {lvl_html}'
+                if i == 0:
+                    left_cell = f'{prem_app_html}<br><b>{svc_label}</b>'
+                    rows_html.append(
+                        f'<tr><td rowspan="{span}" align="center" valign="middle">{left_cell}</td>'
+                        f'<td>{right_cell}</td></tr>'
+                    )
+                else:
+                    rows_html.append(f'<tr><td>{right_cell}</td></tr>')
+                fb_lines.append(f"  {prem_flag_html} <b>{c_name_esc}</b>  {lvl_plain}")
 
-            txt += f"{_format_svc(app_full_name, prem_app_html)} | {prem_flag_html} {c_name} | <b>{pct:.1f}%</b>\n"
+    rich_html = (
+        f'<p>{bolt_html} <b>LIVE TRAFFIC DASHBOARD</b></p>\n'
+        f'<table bordered>'
+        f'<thead><tr><th align="center">Category</th><th align="left">Country &amp; Traffic</th></tr></thead>'
+        f'<tbody>{"".join(rows_html)}</tbody>'
+        f'</table>\n'
+        f'<blockquote>{fire_html} <i>Data is updated based on OTP activity in the last {_tw_min} minutes.</i></blockquote>'
+    )
+    fb_lines.append(f"\n<blockquote>🔥 <i>Data is updated based on OTP activity in the last {_tw_min} minutes.</i></blockquote>")
+    fallback_txt = render_body_text("\n".join(fb_lines))
 
-        txt += f"\n<i>Total OTPs: {total_all}</i>\n"
+    kb = [
+        [{"text": "Refresh", "icon_custom_emoji_id": "5465368548702446780", "_fallback_emoji": "🔄", "callback_data": "refresh_traffic", "style": "primary"}],
+        [{"text": "« Back", "callback_data": "back_to_stats"}],
+    ]
+    return rich_html, fallback_txt, {"inline_keyboard": kb}
 
-    txt = render_body_text(txt)
-    kb.append([{"text": "Refresh", "icon_custom_emoji_id": "5465368548702446780", "callback_data": "refresh_traffic", "style": "primary"}])
-    kb.append([{"text": "« Back", "callback_data": "back_to_stats"}])
 
-    return txt, {"inline_keyboard": kb}
+def build_traffic_ui():
+    _r, fb, markup = build_traffic_rich_ui()
+    return fb, markup
 
 def build_top_referrer_ui():
     try:
@@ -7558,63 +7707,67 @@ def _lb_fetch_alltime():
         print(f"[lb_fetch_alltime] {e}")
         return []
 
-def build_leaderboard_ui(mode="today"):
+def build_leaderboard_rich_ui(mode="today"):
+    """Build native-table Leaderboard UI matching Live Traffic & Wallet dashboards."""
     from datetime import timedelta
     now = datetime.now()
 
     if mode == "today":
         rows    = _lb_fetch_today()
         entries = [(uid, cnt, _lb_get_name(uid)) for uid, cnt in rows]
-        header  = f"{PEM['graph']}  <b>TODAY'S LEADERBOARD</b>  ✨"
-        sub     = f"<i>📅 {now.strftime('%A, %d %b %Y')} — Top OTP earners</i>"
-        empty_msg = (
-            f"{PEM['msg']} <i>No OTP activity yet today.</i>\n"
-            "<i>Be the first to receive an OTP and claim the top spot!</i>"
-        )
-
+        title_txt = "TODAY'S LEADERBOARD"
+        sub_txt   = f"📅 {now.strftime('%A, %d %b %Y')} — Top OTP earners"
+        empty_txt = "No OTP activity yet today. Be the first to claim the top spot!"
     elif mode == "weekly":
         rows    = _lb_fetch_weekly()
         entries = [(uid, cnt, _lb_get_name(uid)) for uid, cnt in rows]
         start   = (now - timedelta(days=6)).strftime("%d %b")
         end     = now.strftime("%d %b %Y")
-        header  = f"{PEM['graph']}  <b>WEEKLY LEADERBOARD</b>  ✨"
-        sub     = f"<i>📅 {start} → {end} — Last 7 days</i>"
-        empty_msg = f"{PEM['msg']} <i>No OTP activity recorded this week yet.</i>"
-
+        title_txt = "WEEKLY LEADERBOARD"
+        sub_txt   = f"📅 {start} → {end} — Last 7 days"
+        empty_txt = "No OTP activity recorded this week yet."
     else:  # alltime
         rows    = _lb_fetch_alltime()
-        # Use _lb_get_name() — same as today/weekly — so usernames and first
-        # names are always html.escape()'d before being embedded in HTML.
-        # The previous inline `f"@{uname}"` path skipped escaping entirely,
-        # meaning a username containing "<", ">", or "&" would break the HTML
-        # or (in a worst case) inject arbitrary tags into the message.
         entries = [(uid, cnt, _lb_get_name(uid)) for uid, cnt, _, _ in rows]
-        header  = f"{PEM['rocket']}  <b>ALL-TIME LEADERBOARD</b>  ✨"
-        sub     = f"<i>💎 The greatest OTP earners of all time</i>"
-        empty_msg = f"{PEM['msg']} <i>No OTP data has been recorded yet.</i>"
+        title_txt = "ALL-TIME LEADERBOARD"
+        sub_txt   = "💎 The greatest OTP earners of all time"
+        empty_txt = "No OTP data has been recorded yet."
 
-    # ── Render ──────────────────────────────────────────────────────────────
-    DIVIDER = "━━━━━━━━━━━━━━━━━━━━━"
-    txt = f"{header}\n{sub}\n{DIVIDER}\n"
+    trophy_html = '<tg-emoji emoji-id="5361409666476013371">🏆</tg-emoji>'
+    medals_html = [
+        '<tg-emoji emoji-id="5361607641706451754">🥇</tg-emoji>',
+        '<tg-emoji emoji-id="5361498674855269181">🥈</tg-emoji>',
+        '<tg-emoji emoji-id="5361554452416003460">🥉</tg-emoji>',
+    ]
+    rows_html = []
+    fb_lines = [f"{trophy_html} <b>{title_txt}</b>\n"]
 
     if not entries:
-        txt += f"\n{empty_msg}\n\n"
+        rows_html.append(f'<tr><td colspan="3" align="center"><i>{html.escape(empty_txt)}</i></td></tr>')
+        fb_lines.append(f"<i>{html.escape(empty_txt)}</i>")
     else:
-        for i, (uid, cnt, name) in enumerate(entries):
-            rank = _LB_RANK_ICONS[i] if i < len(_LB_RANK_ICONS) else f"<b>{i+1}.</b>"
+        for i, (_uid, cnt, name) in enumerate(entries):
+            rank_cell = medals_html[i] if i < 3 else f"<b>{i+1}</b>"
             cnt_fmt = f"{cnt:,}"
-            txt += f"{rank}  <b>{name}</b>  —  <code>{cnt_fmt}</code> OTPs\n"
-        txt += "\n"
+            rows_html.append(
+                f'<tr><td align="center">{rank_cell}</td>'
+                f'<td><b>{name}</b></td>'
+                f'<td align="right"><code>{cnt_fmt}</code></td></tr>'
+            )
+            rank_fb = _LB_RANK_ICONS[i] if i < len(_LB_RANK_ICONS) else f"<b>{i+1}.</b>"
+            fb_lines.append(f"{rank_fb}  <b>{name}</b> — <code>{cnt_fmt}</code> OTPs")
 
-    txt += DIVIDER
+    rich_html = (
+        f'<p>{trophy_html} <b>{title_txt}</b></p>\n'
+        f'<table bordered>'
+        f'<thead><tr><th align="center">Rank</th><th align="left">User</th><th align="right">OTPs</th></tr></thead>'
+        f'<tbody>{"".join(rows_html)}</tbody>'
+        f'</table>\n'
+        f'<blockquote><i>{html.escape(sub_txt)}</i></blockquote>'
+    )
+    fb_lines.append(f"\n<blockquote><i>{html.escape(sub_txt)}</i></blockquote>")
+    fallback_txt = render_body_text("\n".join(fb_lines))
 
-    # render_body_text converts plain emojis (📅 💎 ✨ 1️⃣–9️⃣ etc.) to
-    # <tg-emoji> premium tags; PEM values are already tags and pass through.
-    txt = render_body_text(txt)
-
-    # ── Keyboard — icon_custom_emoji_id adds the premium icon; the text label
-    # must NOT also start with a plain emoji or Telegram renders both the icon
-    # AND the emoji character — showing the emoji twice on every button.
     s_today   = "primary" if mode == "today"   else "success"
     s_weekly  = "primary" if mode == "weekly"  else "success"
     s_alltime = "primary" if mode == "alltime" else "success"
@@ -7622,28 +7775,109 @@ def build_leaderboard_ui(mode="today"):
         [
             {"text": "Refresh",
              "icon_custom_emoji_id": "5798596554184986461",
+             "_fallback_emoji": "🔄",
              "callback_data": f"lb_{mode}", "style": "primary"},
         ],
         [
             {"text": "Today",
              "icon_custom_emoji_id": "5413879192267805083",
+             "_fallback_emoji": "📅",
              "callback_data": "lb_today",   "style": s_today},
             {"text": "Weekly",
              "icon_custom_emoji_id": "5440539497383087970",
+             "_fallback_emoji": "📊",
              "callback_data": "lb_weekly",  "style": s_weekly},
         ],
         [
             {"text": "All Time",
              "icon_custom_emoji_id": "5998897065613071275",
+             "_fallback_emoji": "🏆",
              "callback_data": "lb_alltime", "style": s_alltime},
         ],
         [
             {"text": "Close",
              "icon_custom_emoji_id": "5420130255174145507",
+             "_fallback_emoji": "❌",
              "callback_data": "close_msg",  "style": "danger"},
         ],
     ]
-    return txt, {"inline_keyboard": kb}
+    return rich_html, fallback_txt, {"inline_keyboard": kb}
+
+
+def build_leaderboard_ui(mode="today"):
+    _r, fb, markup = build_leaderboard_rich_ui(mode)
+    return fb, markup
+
+
+def _set_user_wallet(user_id, field, value):
+    """Persist a user's saved Bkash or Polygon (USDT) wallet address."""
+    if field not in ("bkash_wallet", "polygon_wallet"):
+        return
+    clean_val = (value or "").strip()[:128]
+    with db_lock:
+        conn = get_db_conn()
+        conn.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
+        conn.execute(f"UPDATE users SET {field}=? WHERE user_id=?", (clean_val, user_id))
+        conn.commit()
+        conn.close()
+    if user_id in user_cache:
+        user_cache[user_id][field] = clean_val
+    if _firebase_sync is not None and _firebase_sync.enabled:
+        _firebase_sync.mark_dirty()
+
+
+def build_wallet_rich_ui(chat_id):
+    """Build screenshot-matched USER WALLET DASHBOARD using native Bot API 10.1 table."""
+    u_data = get_user(chat_id)
+    bal = round(float(u_data.get("balance", 0.0) or 0.0), 4)
+    deposit_bal = round(float(u_data.get("deposit_balance", 0.0) or 0.0), 4)
+    bkash_addr = (u_data.get("bkash_wallet") or "").strip() or "Not Set"
+    poly_addr = (u_data.get("polygon_wallet") or "").strip() or "Not Set"
+
+    tether_html = '<tg-emoji emoji-id="5359437015752401733">💵</tg-emoji>'
+    id_html = '<tg-emoji emoji-id="5352862640592949843">🆔</tg-emoji>'
+    warn_html = '<tg-emoji emoji-id="5336944168944047463">⚠️</tg-emoji>'
+    bal_disp = html.escape(format_currency(bal))
+    bkash_disp = html.escape(bkash_addr if len(bkash_addr) <= 22 else bkash_addr[:10] + "…" + bkash_addr[-6:])
+    poly_disp = html.escape(poly_addr if len(poly_addr) <= 22 else poly_addr[:10] + "…" + poly_addr[-6:])
+
+    dep_row = ""
+    dep_fb = ""
+    if deposit_bal > 0:
+        dep_disp = html.escape(format_currency(deposit_bal))
+        dep_row = f'<tr><td>💳 <b>Product Deposit</b></td><td align="right"><code>{dep_disp}</code></td></tr>'
+        dep_fb = f"💳 <b>Product Deposit:</b> <code>{dep_disp}</code>\n"
+
+    rich_html = (
+        f'<p>{tether_html} <b>USER WALLET DASHBOARD</b></p>\n'
+        f'<table bordered><tbody>'
+        f'<tr><td>{id_html} <b>User ID</b></td><td align="right"><code>{chat_id}</code></td></tr>'
+        f'<tr><td>{tether_html} <b>Available Balance</b></td><td align="right"><code>{bal_disp}</code></td></tr>'
+        f'{dep_row}'
+        f'<tr><td>🩷 <b>Bkash</b></td><td align="right"><code>{bkash_disp}</code></td></tr>'
+        f'<tr><td>🟣 <b>Polygon (USDT)</b></td><td align="right"><code>{poly_disp}</code></td></tr>'
+        f'</tbody></table>\n'
+        f'<blockquote>{warn_html} <i>Double-check your wallet! Wrong details = no refund.</i></blockquote>'
+    )
+    fallback_txt = render_body_text(
+        f"{tether_html} <b>USER WALLET DASHBOARD</b>\n\n"
+        f"{id_html} <b>User ID:</b> <code>{chat_id}</code>\n"
+        f"{tether_html} <b>Available Balance:</b> <code>{bal_disp}</code>\n"
+        f"{dep_fb}"
+        f"🩷 <b>Bkash:</b> <code>{bkash_disp}</code>\n"
+        f"🟣 <b>Polygon (USDT):</b> <code>{poly_disp}</code>\n\n"
+        f"<blockquote>{warn_html} <i>Double-check your wallet! Wrong details = no refund.</i></blockquote>"
+    )
+    kb = [
+        [
+            {"text": "REFER", "icon_custom_emoji_id": "5420517437885943844", "_fallback_emoji": "🔗", "callback_data": "wallet_refer", "style": "primary"},
+            {"text": "SET WALLET", "icon_custom_emoji_id": "5420155432272438703", "_fallback_emoji": "⚙️", "callback_data": "set_wallet_menu", "style": "success"},
+        ],
+        [
+            {"text": "WITHDRAW", "icon_custom_emoji_id": "5190899075968441286", "_fallback_emoji": "💳", "callback_data": "profile_withdraw", "style": "danger"},
+        ],
+    ]
+    return rich_html, fallback_txt, {"inline_keyboard": kb}
 
 # ==========================================
 # /leaderboard  (Owner/Admin only — separate from the menu LEADERBOARD button)
@@ -8515,47 +8749,93 @@ def _cc_button_row(cc_on):
         return [{"text": "Remove CC", "icon_custom_emoji_id": "5422557736330106570", "callback_data": "toggle_cc", "style": "danger"}]
     return [{"text": "Add CC", "icon_custom_emoji_id": "5420323438508155202", "callback_data": "toggle_cc", "style": "success"}]
 
+def _resolve_otp_group_url() -> str:
+    """Return a valid OTP Group URL if configured (ignoring default placeholder)."""
+    lnk = (bot_settings.get("otp_link") or "").strip()
+    if lnk.lower().rstrip("/") in ("", "https://t.me/your_otp_group", "http://t.me/your_otp_group", "@your_otp_group"):
+        return ""
+    if lnk.startswith(("https://", "http://", "tg://")):
+        return lnk
+    if lnk.startswith("@") and len(lnk) > 1:
+        return f"https://t.me/{lnk[1:].strip('/')}"
+    return ""
+
+
 def _build_num_card_kb(nums, service, country, emoji_id_srv, cc_on):
-    """Build inline keyboard rows for the number assignment card."""
+    """Build screenshot-matched inline keyboard for the allocated number card."""
     kb = []
     for num in nums:
         clean_num = re.sub(r'[^\d]', '', str(num))
         display_num = f"+{clean_num}" if clean_num else str(num)
-        kb.append([{"text": display_num, "copy_text": {"text": display_num}}])
+        flag_char, _iso, flag_eid = get_flag_info_from_num(display_num)
+        if flag_eid:
+            kb.append([{
+                "text": display_num,
+                "icon_custom_emoji_id": str(flag_eid),
+                "_fallback_emoji": flag_char,
+                "copy_text": {"text": display_num},
+                "style": "success",
+            }])
+        else:
+            kb.append([{
+                "text": f"{flag_char} {display_num}",
+                "copy_text": {"text": display_num},
+                "style": "success",
+            }])
     c_btns = bot_settings["custom_messages"].get("get_number", {}).get("buttons", [])
     for c_b in c_btns:
         b_copy = c_b.copy()
         kb.append([b_copy])
+
+    otp_url = _resolve_otp_group_url()
+    view_otp_btn = (
+        {
+            "text": "VIEW OTP",
+            "icon_custom_emoji_id": "5337302974806922068",
+            "_fallback_emoji": "📩",
+            "url": otp_url,
+            "style": "primary",
+        }
+        if otp_url
+        else {
+            "text": "VIEW OTP",
+            "icon_custom_emoji_id": "5337302974806922068",
+            "_fallback_emoji": "📩",
+            "callback_data": "no_otp_link",
+            "style": "primary",
+        }
+    )
+    kb.append([
+        {
+            "text": "COUNTRY",
+            "icon_custom_emoji_id": "5334590977837403844",
+            "_fallback_emoji": "🌐",
+            "callback_data": f"g_c_{service}",
+            "style": "primary",
+        },
+        view_otp_btn,
+    ])
+    kb.append([{
+        "text": "CHANGE NUMBER",
+        "icon_custom_emoji_id": "5465368548702446780",
+        "_fallback_emoji": "🔄",
+        "callback_data": f"c_n_{service}_{country}",
+        "style": "danger",
+    }])
     return kb
 
-def _build_number_assigned_text(nums, service, country, otp_price):
+
+def _build_number_assigned_text(nums, service, country, otp_price=None):
+    """Build screenshot-matched minimal Allocated Number header."""
     country_name_disp, hdr_flag_html = _flag_display(country)
     first_num = str(nums[0]) if nums else ""
     _, iso = get_flag_and_code(first_num)
-    dial_code = _get_phone_prefix(first_num)
-    if not dial_code:
-        c_digits = re.sub(r'[^\d]', '', str(country).split()[0]) if country else ""
-        dial_code = c_digits or ""
-    loc_parts = [f"{hdr_flag_html} <b>{html.escape(str(country_name_disp))}"]
-    if dial_code:
-        loc_parts.append(f"+{dial_code}")
-    if iso and iso != "XX":
-        loc_parts.append(iso)
-    loc_line = " • ".join(loc_parts) + "</b>"
-
-    num_lines = []
-    for i, n in enumerate(nums, 1):
-        clean_n = re.sub(r'[^\d]', '', str(n))
-        disp_n = f"+{clean_n}" if clean_n else str(n)
-        num_lines.append(f"{i}. {disp_n}")
-
+    iso_part = f" ({iso})" if iso and iso != "XX" else ""
+    verified_html = '<tg-emoji emoji-id="5352694861990501856">✅</tg-emoji>'
+    clock_html = '<tg-emoji emoji-id="5336983442125001376">🕓</tg-emoji>'
     body = (
-        f"✅ <b>NUMBERS ASSIGNED SUCCESSFULLY!</b>\n\n"
-        f"{loc_line}\n\n"
-        f"📞 <b>Your Phone Numbers:</b>\n"
-        + "\n".join(num_lines) + "\n\n"
-        f"💰 <b>Reward:</b> {format_currency(otp_price)} Per OTP! 🥳\n\n"
-        f"⏳ <i>Waiting for incoming SMS...</i> 🌀"
+        f"{hdr_flag_html} {html.escape(str(country_name_disp))}{iso_part} <b>Allocated</b> {verified_html}\n\n"
+        f"{clock_html} <b>Waiting for OTP........</b>"
     )
     return render_body_text(body)
 
@@ -8766,6 +9046,22 @@ def _handle_message_inner(msg):
                 _sup_send_admin_reply_to_user(chat_id, _target_uid, msg)
             user_states.pop(chat_id, None)
             temp_data.pop(chat_id, None)
+            return
+
+        # ── Save user Bkash / Polygon (USDT) wallet address ──────────────────
+        if state == "wait_for_set_wallet" and text:
+            _w_field = (temp_data.get(chat_id) or {}).get("wallet_field", "")
+            _w_label = (temp_data.get(chat_id) or {}).get("wallet_label", "Wallet")
+            _val = text.strip()
+            if len(_val) < 4:
+                send_message(chat_id, render_body_text(f"{PEM['warn']} Please enter a valid <b>{html.escape(_w_label)}</b> address/number:"), reply_markup=get_cancel_kb())
+                return
+            _set_user_wallet(chat_id, _w_field, _val)
+            user_states.pop(chat_id, None)
+            temp_data.pop(chat_id, None)
+            send_message(chat_id, render_body_text(f"{PEM['ok']} <b>{html.escape(_w_label)}</b> saved: <code>{html.escape(_val)}</code>"))
+            _w_rich, _w_fb, _w_kb = build_wallet_rich_ui(chat_id)
+            send_rich_message(chat_id, _w_rich, _w_fb, reply_markup=_w_kb)
             return
 
         # 🌟 Auto Captcha Panel Setup Flow 
@@ -10470,8 +10766,8 @@ def _handle_message_inner(msg):
             send_message(chat_id, txt, reply_markup=main_menu(chat_id))
             
     elif text in ("TRAFFIC", "Live Traffic", "📊 Live Traffic"):
-        txt, markup = build_traffic_ui()
-        send_message(chat_id, txt, reply_markup=markup)
+        rich_html, fb_txt, markup = build_traffic_rich_ui()
+        send_rich_message(chat_id, rich_html, fb_txt, reply_markup=markup)
 
     elif text in ("Stats", "📊 Stats"):
         stats_txt = (
@@ -10567,37 +10863,12 @@ def _handle_message_inner(msg):
         send_message(chat_id, txt, reply_markup={"inline_keyboard": kb})
 
     elif text in ("Balance", "PROFILE", "💰 Balance"):
-        u_data = get_user(chat_id)
-        bal = round(u_data.get('balance', 0.0), 4)
-        deposit_bal = round(float(u_data.get('deposit_balance', 0.0) or 0.0), 4)
-        min_w = bot_settings.get('min_withdraw', 0.0)
-        total_refers = u_data.get('total_refers', 0)
-        ref_comm = float(u_data.get('ref_commission_earned', 0.0) or 0.0)
-        ref_bonus = float(u_data.get('ref_bonus_earned', 0.0) or 0.0)
-        ref_link = f"https://t.me/{BOT_USERNAME}?start=ref{chat_id}"
-        profile_txt = (
-            f"💰 <b>Balance</b>\n\n"
-            f"• Available (Main Balance): <b>{format_currency(bal)}</b>\n"
-            f"• Product Deposit Balance: <b>{format_currency(deposit_bal)}</b>\n"
-            f"• Minimum withdraw: <b>{format_currency(min_w)}</b>\n"
-            f"• Referrals: <b>{total_refers}</b>\n"
-            f"• Referral commission earned: <b>{format_currency(ref_comm)}</b>\n"
-            f"• Referral bonuses earned: <b>{format_currency(ref_bonus)}</b>\n\n"
-            f"🔗 <b>Your referral link</b>\n"
-            f"<code>{ref_link}</code>\n\n"
-            f"<i>Main Balance is for OTP earnings &amp; withdrawals. Product Deposit Balance is exclusively for buying products.</i>"
-        )
-        kb_rows = [
-            [{"text": "🚀 Copy Refer Link", "copy_text": {"text": ref_link}}],
-            [{"text": "➕ Deposit", "callback_data": "deposit_info", "style": "primary"},
-             {"text": "💸 Withdraw", "callback_data": "profile_withdraw"}]
-        ]
-        kb = {"inline_keyboard": kb_rows}
-        send_message(chat_id, render_body_text(profile_txt), reply_markup=kb)
+        rich_html, fb_txt, markup = build_wallet_rich_ui(chat_id)
+        send_rich_message(chat_id, rich_html, fb_txt, reply_markup=markup)
 
     elif text in ("LEADERBOARD", "Leaderboard", "🏆 Leaderboard"):
-        txt, markup = build_leaderboard_ui("today")
-        send_message(chat_id, txt, reply_markup=markup)
+        rich_html, fb_txt, markup = build_leaderboard_rich_ui("today")
+        send_rich_message(chat_id, rich_html, fb_txt, reply_markup=markup)
 
     elif text in ("Admin Panel", "⚙️ Admin Panel") and is_admin(chat_id):
         send_message(chat_id, get_admin_text(), reply_markup=admin_panel_keyboard())
@@ -11128,6 +11399,8 @@ _FAST_ACK_EXACT = {
     "manage_otp_groups", "dxa_control", "voltx_control", "stex_control",
     "ivasms_control", "mknetwork_control", "close_msg", "cancel_state",
     "profile_withdraw", "refresh_all_2fa", "gen_2fa",
+    "back_to_wallet", "wallet_refer", "set_wallet_menu",
+    "set_wallet_bkash", "set_wallet_polygon",
 }
 _FAST_ACK_PREFIXES = ("g_s_", "bulk_svc_", "bulk_cnt_", "bulk_cust_")
 
@@ -11526,14 +11799,88 @@ def _handle_callback_inner(call):
         )
 
     elif data == "open_traffic_report":
-        txt, markup = build_traffic_ui()
-        edit_message(chat_id, msg_id, txt, reply_markup=markup)
+        rich_html, fb_txt, markup = build_traffic_rich_ui()
+        edit_rich_message(chat_id, msg_id, rich_html, fb_txt, reply_markup=markup)
         answer_callback(call["id"])
 
     elif data == "open_leaderboard":
-        txt, markup = build_leaderboard_ui("today")
-        edit_message(chat_id, msg_id, txt, reply_markup=markup)
+        rich_html, fb_txt, markup = build_leaderboard_rich_ui("today")
+        edit_rich_message(chat_id, msg_id, rich_html, fb_txt, reply_markup=markup)
         answer_callback(call["id"])
+
+    elif data == "back_to_wallet":
+        rich_html, fb_txt, markup = build_wallet_rich_ui(chat_id)
+        edit_rich_message(chat_id, msg_id, rich_html, fb_txt, reply_markup=markup)
+        answer_callback(call["id"])
+
+    elif data == "wallet_refer":
+        u_data = get_user(chat_id)
+        ref_link = f"https://t.me/{BOT_USERNAME}?start=ref{chat_id}"
+        refs = int(u_data.get("total_refers", 0) or 0)
+        ref_comm = float(u_data.get("ref_commission_earned", 0.0) or 0.0)
+        ref_bonus = float(u_data.get("ref_bonus_earned", 0.0) or 0.0)
+        comm_rate = float(bot_settings.get("ref_commission", 0.0) or 0.0)
+        rich_html = (
+            f'<p>{PEM["link"]} <b>REFERRAL DASHBOARD</b></p>\n'
+            f'<table bordered><tbody>'
+            f'<tr><td>👥 <b>Total Referrals</b></td><td align="right"><code>{refs}</code></td></tr>'
+            f'<tr><td>💵 <b>Commission / OTP</b></td><td align="right"><code>{html.escape(format_currency(comm_rate))}</code></td></tr>'
+            f'<tr><td>💰 <b>Commission Earned</b></td><td align="right"><code>{html.escape(format_currency(ref_comm))}</code></td></tr>'
+            f'<tr><td>🎁 <b>Bonuses Earned</b></td><td align="right"><code>{html.escape(format_currency(ref_bonus))}</code></td></tr>'
+            f'</tbody></table>\n'
+            f'<blockquote>🔗 <code>{html.escape(ref_link)}</code></blockquote>'
+        )
+        fb_txt = render_body_text(
+            f"{PEM['link']} <b>REFERRAL DASHBOARD</b>\n\n"
+            f"👥 Total Referrals: <b>{refs}</b>\n"
+            f"💵 Commission / OTP: <b>{format_currency(comm_rate)}</b>\n"
+            f"💰 Commission Earned: <b>{format_currency(ref_comm)}</b>\n"
+            f"🎁 Bonuses Earned: <b>{format_currency(ref_bonus)}</b>\n\n"
+            f"<code>{ref_link}</code>"
+        )
+        kb = {"inline_keyboard": [
+            [{"text": "Copy Refer Link", "icon_custom_emoji_id": "5420517437885943844", "_fallback_emoji": "🚀", "copy_text": {"text": ref_link}, "style": "success"}],
+            [{"text": "« Back", "callback_data": "back_to_wallet", "style": "primary"}],
+        ]}
+        edit_rich_message(chat_id, msg_id, rich_html, fb_txt, reply_markup=kb)
+        answer_callback(call["id"])
+
+    elif data == "set_wallet_menu":
+        u_data = get_user(chat_id)
+        bk = (u_data.get("bkash_wallet") or "").strip() or "Not Set"
+        pl = (u_data.get("polygon_wallet") or "").strip() or "Not Set"
+        kb = {"inline_keyboard": [
+            [
+                {"text": "Set Bkash", "callback_data": "set_wallet_bkash", "style": "success"},
+                {"text": "Set Polygon (USDT)", "callback_data": "set_wallet_polygon", "style": "primary"},
+            ],
+            [{"text": "« Back", "callback_data": "back_to_wallet", "style": "danger"}],
+        ]}
+        txt = render_body_text(
+            f"⚙️ <b>SET WALLET</b>\n\n"
+            f"🩷 <b>Bkash:</b> <code>{html.escape(bk)}</code>\n"
+            f"🟣 <b>Polygon (USDT):</b> <code>{html.escape(pl)}</code>\n\n"
+            f"<i>Select a wallet below to update it:</i>"
+        )
+        edit_message(chat_id, msg_id, txt, reply_markup=kb)
+        answer_callback(call["id"])
+
+    elif data in ("set_wallet_bkash", "set_wallet_polygon"):
+        if data == "set_wallet_bkash":
+            _wf, _wl, _ex = "bkash_wallet", "Bkash", "01XXXXXXXXX"
+        else:
+            _wf, _wl, _ex = "polygon_wallet", "Polygon (USDT)", "0x..."
+        user_states[chat_id] = "wait_for_set_wallet"
+        temp_data[chat_id] = {"wallet_field": _wf, "wallet_label": _wl}
+        edit_message(
+            chat_id, msg_id,
+            render_body_text(f"⚙️ <b>Enter your {_wl} wallet</b>\n\nExample: <code>{_ex}</code>\n\n<i>Double-check before sending!</i>"),
+            reply_markup=get_cancel_kb(),
+        )
+        answer_callback(call["id"])
+
+    elif data == "no_otp_link":
+        answer_callback(call["id"], "OTP Group link is not configured yet.", show_alert=True)
 
     elif data == "open_top_referrer":
         txt, markup = build_top_referrer_ui()
@@ -11566,14 +11913,14 @@ def _handle_callback_inner(call):
         answer_callback(call["id"], "This feature will be added later!", show_alert=True)
         
     elif data == "refresh_traffic":
-        txt, markup = build_traffic_ui()
-        edit_message(chat_id, msg_id, txt, reply_markup=markup)
+        rich_html, fb_txt, markup = build_traffic_rich_ui()
+        edit_rich_message(chat_id, msg_id, rich_html, fb_txt, reply_markup=markup)
         answer_callback(call["id"], "✅ Traffic Refreshed!", show_alert=False)
 
     elif data in ("lb_today", "lb_weekly", "lb_alltime"):
         mode = "today" if data == "lb_today" else ("weekly" if data == "lb_weekly" else "alltime")
-        txt, markup = build_leaderboard_ui(mode)
-        edit_message(chat_id, msg_id, txt, reply_markup=markup)
+        rich_html, fb_txt, markup = build_leaderboard_rich_ui(mode)
+        edit_rich_message(chat_id, msg_id, rich_html, fb_txt, reply_markup=markup)
         answer_callback(call["id"], "✅ Refreshed!", show_alert=False)
 
     elif data.startswith("exp_rng_"):
@@ -14174,20 +14521,8 @@ def _handle_callback_inner(call):
         country_name_disp, hdr_flag_html = _flag_display(country)
         app_full_name_tc, srv_html_cb = get_service_info_html(service)
         _tc_otp_price = _get_batch_price(service, country)
-        header_txt = render_body_text(
-            f"{_format_svc(app_full_name_tc, srv_html_cb)}  |  {hdr_flag_html} <b>{country_name_disp}</b>\n"
-            f'<tg-emoji emoji-id="5409048419211682843">💲</tg-emoji> Price: <b>{format_currency(_tc_otp_price)}</b> / OTP'
-        )
+        header_txt = _build_number_assigned_text(nums, service, country, _tc_otp_price)
         kb = _build_num_card_kb(nums, service, country, emoji_id_srv, cc_on)
-        kb.append([
-            {"text": "Country", "icon_custom_emoji_id": "5370715282044100355", "callback_data": f"g_c_{service}", "style": "primary"},
-            {"text": "Refresh", "icon_custom_emoji_id": "5798596554184986461", "callback_data": f"c_n_{service}_{country}", "style": "success"}
-        ])
-        if cc_on:
-            kb.append([{"text": "Remove CC", "icon_custom_emoji_id": "5422557736330106570", "callback_data": "toggle_cc", "style": "danger"}])
-        else:
-            kb.append([{"text": "Add CC", "icon_custom_emoji_id": "5420323438508155202", "callback_data": "toggle_cc", "style": "success"}])
-        kb.append([{"text": "OTP Group", "icon_custom_emoji_id": "5429405838345265327", "url": bot_settings["otp_link"]}])
 
         answer_callback(call["id"])
         if msg_id:
@@ -14454,8 +14789,6 @@ def _handle_callback_inner(call):
         header_txt = _build_number_assigned_text(fetched_nums, ntf_service, ntf_country, _ntf_otp_price)
         _cc_pref = _user_cc_on(chat_id)
         kb = _build_num_card_kb(fetched_nums, ntf_service, ntf_country, emoji_id_srv, _cc_pref)
-        kb.append([{"text": "🔄 Change Number", "callback_data": f"c_n_{ntf_service}_{ntf_country}"}])
-        kb.append([{"text": "🔗 OTP Group", "url": bot_settings["otp_link"]}])
 
         answer_callback(call["id"])
         at_log_number(chat_id, fetched_nums, ntf_service, ntf_country)   # [admin-tools] history
@@ -14725,9 +15058,6 @@ def _handle_callback_inner(call):
         # Number rows
         _cc_pref = _user_cc_on(chat_id)
         kb = _build_num_card_kb(fetched_nums, service, country, emoji_id_srv, _cc_pref)
-        # Bottom action rows
-        kb.append([{"text": "🔄 Change Number", "callback_data": f"c_n_{service}_{country}"}])
-        kb.append([{"text": "🔗 OTP Group", "url": bot_settings["otp_link"]}])
 
         expire_previous_number(chat_id, current_msg_id=msg_id)
         _evict_number_from_other_sessions(fetched_nums, chat_id)
